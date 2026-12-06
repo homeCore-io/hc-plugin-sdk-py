@@ -199,6 +199,67 @@ everything.
 
 Levels are `PluginNotice.info`, `.warning`, and `.error`.
 
+## Connection health, diagnostics and command results
+
+Every heartbeat says who sent it, so homeCore can tell two copies of a plugin
+apart without a shell on the host:
+
+| Field | Meaning |
+|---|---|
+| `instance_id` | Random, chosen once per process start |
+| `pid` | The process id |
+| `connects` | Broker connections accepted since start (1 = never reconnected) |
+| `replaced` | Connections that ended within 5 s of being accepted — most likely another client with this id took its place |
+| `dropped_commands` | Commands the plugin received but could not handle |
+| `diagnostics` | Whatever your plugin puts there (below) |
+
+**One connection per id.** `run()` raises `DuplicatePluginError` if this
+process is already running a plugin with the same id. Two clients with one id
+push each other off the broker every few seconds, and commands reaching the
+wrong one are lost.
+
+**Notices the SDK raises itself.** More than 3 replaced connections within 5
+minutes raises the error notice `connection_replaced` ("another connection
+keeps taking this plugin's place"); it clears after 5 minutes without one. A
+login the broker refuses raises the error notice `login_refused` and the SDK
+keeps retrying every 30 s or more instead of every second; a successful
+connect clears it.
+
+**Diagnostics** are free-form facts for someone troubleshooting from a
+distance. homeCore passes them through unchanged and shows them on the
+plugin's page. They go out with the next heartbeat:
+
+```python
+self.set_diagnostic("last_good_poll", "2026-12-05T10:00:00Z")
+self.set_diagnostic("event_stream", "connected")
+self.set_diagnostic("event_stream", None)     # removes the key
+self.set_diagnostics({"bridges_reachable": 2})  # replaces the whole object
+```
+
+**Dropped commands.** Call `self.dropped_command()` wherever you throw a
+command away (a full queue, a device that isn't ready). The SDK counts one
+itself when `on_command` raises; it logs the exception and keeps running.
+
+**Command results.** Once you have acted on a command, you can say how it
+went. homeCore matches the result to the latest unconfirmed command to that
+device: `ok=False` marks the command failed and shows your message to the
+operator, `ok=True` confirms it even when no state changed. It is optional;
+a state update after the command confirms it too.
+
+```python
+def on_command(self, device_id, payload):
+    try:
+        self.hub.send(device_id, payload)
+    except HubUnreachable:
+        self.publish_command_result(device_id, False, code="unreachable",
+                                    message="The hub did not answer.")
+        return
+    self.publish_command_result(device_id, True)
+```
+
+It goes to `homecore/devices/{id}/cmd/result` as
+`{"ok": bool, "code"?: str, "message"?: str}`, QoS 1, not retained.
+
 ## Alerts — what needs attention about a device
 
 Notices are about the plugin; **alerts** are about its devices, and live in
@@ -472,6 +533,10 @@ caused the change, so the UI and the audit log can say so.
 | `reconcile_devices(live)` | Unregister everything not in the live set |
 | `stop()` | `on_stop()`, every device offline, the plugin offline, disconnect |
 | `api_access` / `wait_for_api_access(timeout)` | REST access homeCore granted, or `None` |
+| `publish_command_result(device_id, ok, code=, message=)` | How a command went, on `cmd/result` |
+| `dropped_command()` / `dropped_commands` | Count a command you could not handle / the total |
+| `set_diagnostic(key, value)` / `set_diagnostics(dict)` | The heartbeat's `diagnostics`; `None` removes a key |
+| `connects` / `replaced` | Accepted connections / ones another client took over |
 
 ### Hooks to override
 
