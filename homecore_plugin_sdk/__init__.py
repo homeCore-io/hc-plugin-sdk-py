@@ -61,7 +61,7 @@ from .alerts import (
 )
 from .capabilities import Action, Capabilities, Concurrency, ItemOp, RequiresRole
 from . import connection as connection
-from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError
+from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError, instance_id
 from .notices import NoticeLevel, PluginNotice, PluginNotices
 from .persistence import DeviceTracker, ReconcileReport, scoped_snapshot_path
 from . import ui as ui
@@ -103,6 +103,7 @@ __all__ = [
     # Connection health
     "DuplicatePluginError",
     "INSTANCE_ID",
+    "instance_id",
 ]
 
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
@@ -117,10 +118,26 @@ PROTOCOL_VERSION = "0.1.5"
 
 logger = logging.getLogger(__name__)
 
-#: paho's reconnect delays (min, max seconds): its defaults, and the slower
-#: pace kept while the broker refuses the login.
+#: paho's reconnect delays (min, max seconds): its defaults, and the pace
+#: while the broker refuses the login: 2 s doubling to a minute, as the Rust
+#: SDK does. paho doubles from min itself and starts again at min after an
+#: accepted CONNACK or a reconnect_delay_set.
 _RECONNECT_DELAY = (1, 120)
-_REFUSED_RECONNECT_DELAY = (30, 300)
+_REFUSED_RECONNECT_DELAY = (
+    connection.REFUSED_BACKOFF_START_S,
+    connection.REFUSED_BACKOFF_MAX_S,
+)
+
+
+def _refresh_instance_id_after_fork() -> None:
+    """Keep this module's INSTANCE_ID the forked child's own (connection
+    refreshes its copy in a hook registered before this one)."""
+    global INSTANCE_ID
+    INSTANCE_ID = connection.INSTANCE_ID
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_refresh_instance_id_after_fork)
 
 
 def _u64(v: Any, default: int) -> int:
@@ -897,13 +914,16 @@ class PluginBase(ABC):
             # nothing to expire.
             "notices": self.notices.to_wire(),
             # Who this is, so two copies of one plugin can be told apart.
-            "instance_id": INSTANCE_ID,
+            "instance_id": instance_id(),
             "pid": os.getpid(),
             "connects": self._connection.connects,
             "replaced": self._connection.replaced,
             "dropped_commands": self.dropped_commands,
-            "diagnostics": self.diagnostics,
         }
+        # Left out when there is nothing to say, as the Rust SDK does.
+        diagnostics = self.diagnostics
+        if diagnostics:
+            hb["diagnostics"] = diagnostics
         self._publish(
             f"homecore/plugins/{self.PLUGIN_ID}/heartbeat",
             json.dumps(hb),
@@ -1105,20 +1125,30 @@ class PluginBase(ABC):
         """Connect to the broker and block until interrupted.
 
         Raises :class:`DuplicatePluginError` when this process is already
-        running a plugin with the same id (this one included): two clients
-        with one id knock each other off the broker every few seconds.
+        connected to the same broker with the same plugin id (this plugin
+        included): two clients with one id knock each other off the broker
+        every few seconds.
+
+        A plugin runs once: after :meth:`stop` this raises ``RuntimeError``;
+        create a new instance to run again.
         """
+        if self._stopping:
+            raise RuntimeError(
+                f"Plugin {self.PLUGIN_ID} has been stopped and cannot run again; "
+                "create a new instance to run it again."
+            )
         supervised.watch(self.PLUGIN_ID)
         try:
             import paho.mqtt.client as mqtt
         except ImportError as exc:
             raise ImportError("paho-mqtt is required: pip install paho-mqtt") from exc
 
-        connection.claim_id(self.PLUGIN_ID)
+        host, port = self.broker_host, self.broker_port
+        connection.claim_id(self.PLUGIN_ID, host, port)
         try:
             self._run(mqtt)
         finally:
-            connection.release_id(self.PLUGIN_ID)
+            connection.release_id(self.PLUGIN_ID, host, port)
 
     def _run(self, mqtt: Any) -> None:
         """The body of :meth:`run`, once the id is claimed."""
@@ -1164,21 +1194,26 @@ class PluginBase(ABC):
                     self._publish_capabilities()
                 self.on_connect()
             else:
+                wait = self._connection.login_refused(str(reason_code))
                 logger.error(
-                    "Broker refused the login (reason_code=%s); retrying every %ss",
+                    "Broker refused the login (reason_code=%s); retrying in %ss",
                     reason_code,
-                    _REFUSED_RECONNECT_DELAY[0],
+                    wait,
                 )
-                self._connection.login_refused(str(reason_code))
                 # Keep trying, but not at full speed against a broker that
-                # will keep saying no.
-                c.reconnect_delay_set(*_REFUSED_RECONNECT_DELAY)
+                # will keep saying no: 2 s doubling to a minute. Set once per
+                # run of refusals; setting it again would put paho back at
+                # the start instead of letting it double.
+                if self._connection.refused_streak == 1:
+                    c.reconnect_delay_set(*_REFUSED_RECONNECT_DELAY)
 
         def _on_message(c, userdata, msg):
             self._on_message_handler(msg)
 
         def _on_disconnect(c, userdata, flags, reason_code, properties):
-            if self._connection.disconnected():
+            # A disconnect stop() asked for is not another client taking our
+            # place, however soon after connecting it comes.
+            if self._connection.disconnected(initiated=self._stopping):
                 logger.warning(
                     "Disconnected within %ss of connecting (reason_code=%s): another "
                     "client with the id %s may be taking this one's place",

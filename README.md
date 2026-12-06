@@ -206,24 +206,27 @@ apart without a shell on the host:
 
 | Field | Meaning |
 |---|---|
-| `instance_id` | Random, chosen once per process start |
+| `instance_id` | Random, chosen once per process (a forked child gets its own) |
 | `pid` | The process id |
 | `connects` | Broker connections accepted since start (1 = never reconnected) |
 | `replaced` | Connections that ended within 5 s of being accepted — most likely another client with this id took its place |
 | `dropped_commands` | Commands the plugin received but could not handle |
-| `diagnostics` | Whatever your plugin puts there (below) |
+| `diagnostics` | Whatever your plugin puts there (below); left out when empty |
 
 **One connection per id.** `run()` raises `DuplicatePluginError` if this
-process is already running a plugin with the same id. Two clients with one id
-push each other off the broker every few seconds, and commands reaching the
-wrong one are lost.
+process is already connected to the same broker (host and port) with the same
+plugin id. Two clients with one id push each other off the broker every few
+seconds, and commands reaching the wrong one are lost. Plugins on different
+brokers (tests that each start their own) can share an id. A plugin runs once:
+`run()` after `stop()` raises `RuntimeError`; create a new instance instead.
 
 **Notices the SDK raises itself.** More than 3 replaced connections within 5
 minutes raises the error notice `connection_replaced` ("another connection
 keeps taking this plugin's place"); it clears after 5 minutes without one. A
 login the broker refuses raises the error notice `login_refused` and the SDK
-keeps retrying every 30 s or more instead of every second; a successful
-connect clears it.
+keeps retrying, 2 s after the first refusal and doubling up to a minute
+apart; a successful connect clears it and resets the pace. A disconnect the
+plugin asked for (`stop()`) never counts as replaced.
 
 **Diagnostics** are free-form facts for someone troubleshooting from a
 distance. homeCore passes them through unchanged and shows them on the

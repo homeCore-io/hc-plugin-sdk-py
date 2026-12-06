@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from homecore_plugin_sdk import INSTANCE_ID, DuplicatePluginError, PluginBase, connection
+import homecore_plugin_sdk
+from homecore_plugin_sdk import INSTANCE_ID, DuplicatePluginError, PluginBase, connection, instance_id
 from homecore_plugin_sdk.connection import ConnectionHealth
 from homecore_plugin_sdk.notices import PluginNotices
 
@@ -20,8 +21,8 @@ from tests.test_plugin import _fake_paho
 class Plugin(PluginBase):
     PLUGIN_ID = "plugin.conn_test"
 
-    def __init__(self, fail=False):
-        super().__init__(broker_host="127.0.0.1", broker_port=1883)
+    def __init__(self, fail=False, port=1883):
+        super().__init__(broker_host="127.0.0.1", broker_port=port)
         self.fail = fail
         self.commands = []
 
@@ -71,12 +72,59 @@ def test_a_second_run_with_the_same_id_is_refused_while_the_first_runs():
 
 
 def test_claim_and_release():
-    connection.claim_id("plugin.claim_test")
-    with pytest.raises(DuplicatePluginError):
-        connection.claim_id("plugin.claim_test")
-    connection.release_id("plugin.claim_test")
-    connection.claim_id("plugin.claim_test")
-    connection.release_id("plugin.claim_test")
+    connection.claim_id("plugin.claim_test", "127.0.0.1", 41883)
+    with pytest.raises(DuplicatePluginError, match="127.0.0.1:41883"):
+        connection.claim_id("plugin.claim_test", "127.0.0.1", 41883)
+    connection.release_id("plugin.claim_test", "127.0.0.1", 41883)
+    connection.claim_id("plugin.claim_test", "127.0.0.1", 41883)
+    connection.release_id("plugin.claim_test", "127.0.0.1", 41883)
+
+
+def test_the_claim_is_per_broker():
+    """Like the Rust SDK: keyed id@host:port, so tests that each run their own
+    broker can reuse an id in parallel."""
+    connection.claim_id("plugin.claim_test", "127.0.0.1", 41883)
+    try:
+        connection.claim_id("plugin.claim_test", "127.0.0.1", 41884)
+        connection.claim_id("plugin.claim_test", "localhost", 41883)
+        connection.claim_id("plugin.claim_test_2", "127.0.0.1", 41883)
+    finally:
+        for host, port, pid in [
+            ("127.0.0.1", 41883, "plugin.claim_test"),
+            ("127.0.0.1", 41884, "plugin.claim_test"),
+            ("localhost", 41883, "plugin.claim_test"),
+            ("127.0.0.1", 41883, "plugin.claim_test_2"),
+        ]:
+            connection.release_id(pid, host, port)
+
+
+def test_the_same_id_on_two_brokers_runs_in_parallel():
+    first, second = Plugin(port=41883), Plugin(port=41884)
+    started, release = threading.Event(), threading.Event()
+    client = MagicMock()
+    client.loop_forever.side_effect = lambda: (started.set(), release.wait(5))
+    with patch.dict(sys.modules, _fake_paho(client)):
+        t = threading.Thread(target=first.run)
+        t.start()
+        assert started.wait(5)
+        try:
+            client.loop_forever.side_effect = None
+            second.run()  # no DuplicatePluginError
+        finally:
+            release.set()
+            t.join(5)
+
+
+def test_a_stopped_plugin_cannot_run_again():
+    plugin = Plugin()
+    client = MagicMock()
+    with patch.dict(sys.modules, _fake_paho(client)):
+        plugin.run()
+        plugin.stop()
+        with pytest.raises(RuntimeError, match="create a new instance"):
+            plugin.run()
+        # The id was not claimed by the refused run: a new instance runs.
+        Plugin().run()
 
 
 # ── heartbeat fields ───────────────────────────────────────────────────
@@ -95,7 +143,7 @@ def test_the_heartbeat_says_who_this_is():
     plugin.set_diagnostic("stream_up", None)  # removed
     plugin.enable_management(interval_secs=3600)
     hb = _heartbeat(client)
-    assert hb["instance_id"] == INSTANCE_ID and len(INSTANCE_ID) == 32
+    assert hb["instance_id"] == instance_id() == INSTANCE_ID and len(INSTANCE_ID) == 32
     assert hb["pid"] == os.getpid()
     assert hb["connects"] == 2
     assert hb["replaced"] == 0
@@ -109,6 +157,73 @@ def test_set_diagnostics_replaces_the_whole_object():
     plugin.set_diagnostic("a", 1)
     plugin.set_diagnostics({"b": {"c": 2}})
     assert plugin.diagnostics == {"b": {"c": 2}}
+
+
+def test_empty_diagnostics_are_left_out_of_the_heartbeat():
+    """As the Rust SDK does: no diagnostics, no field."""
+    plugin = Plugin()
+    client = MagicMock()
+    with patch.dict(sys.modules, _fake_paho(client)):
+        plugin.run()
+    client.on_connect(client, None, None, 0, None)
+    plugin.enable_management(interval_secs=3600)
+    assert "diagnostics" not in _heartbeat(client)
+    plugin.set_diagnostic("a", 1)
+    plugin.set_diagnostic("a", None)
+    plugin._publish_heartbeat()
+    assert "diagnostics" not in _heartbeat(client)
+    plugin.stop()
+
+
+def test_the_instance_id_follows_the_process(monkeypatch):
+    """Computed per pid, so a forked child does not report its parent's."""
+    monkeypatch.setattr(connection, "_instance", connection._instance)
+    first = instance_id()
+    assert instance_id() == first
+    with patch.object(connection.os, "getpid", return_value=os.getpid() + 100000):
+        other = instance_id()
+    assert other != first and len(other) == 32
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_forked_child_gets_its_own_instance_id_and_no_claims():
+    connection.claim_id("plugin.fork_test", "127.0.0.1", 41883)
+    try:
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.close(r)
+                ok = True
+                try:
+                    connection.claim_id("plugin.fork_test", "127.0.0.1", 41883)
+                except Exception:
+                    ok = False
+                out = json.dumps(
+                    [
+                        instance_id(),
+                        connection.INSTANCE_ID,
+                        homecore_plugin_sdk.INSTANCE_ID,
+                        ok,
+                    ]
+                )
+                os.write(w, out.encode())
+            finally:
+                os._exit(0)
+        os.close(w)
+        data = b""
+        while chunk := os.read(r, 4096):
+            data += chunk
+        os.close(r)
+        os.waitpid(pid, 0)
+        child_id, child_mod, child_pkg, claimed = json.loads(data)
+        assert child_id != instance_id()
+        assert child_mod == child_id and child_pkg == child_id
+        assert claimed, "the parent's claim must not carry into the child"
+        assert instance_id() == INSTANCE_ID
+    finally:
+        connection.release_id("plugin.fork_test", "127.0.0.1", 41883)
 
 
 # ── replaced connections ───────────────────────────────────────────────
@@ -174,6 +289,52 @@ def test_paho_callbacks_drive_the_counts():
     assert connection.REPLACED_CODE in plugin.notices
 
 
+def test_the_replaced_notice_is_raised_once_while_it_holds():
+    """Not re-raised with a new count on every replaced connection, which
+    would push an extra heartbeat each time."""
+    clock = Clock()
+    notices = PluginNotices()
+    raised = []
+    real = notices.raise_
+    notices.raise_ = lambda n: (raised.append(n.code), real(n))
+    health = ConnectionHealth(notices, clock)
+    for _ in range(8):
+        health.connected()
+        clock.t += 1
+        health.disconnected()
+    assert raised.count(connection.REPLACED_CODE) == 1
+    assert connection.REPLACED_CODE in notices
+    # Cleared after a quiet spell, then it can go up again.
+    clock.t += connection.QUIET_CLEAR_S + 1
+    health.tick()
+    assert connection.REPLACED_CODE not in notices
+    for _ in range(4):
+        health.connected()
+        clock.t += 1
+        health.disconnected()
+    assert raised.count(connection.REPLACED_CODE) == 2
+
+
+def test_a_disconnect_we_asked_for_is_not_replaced():
+    clock = Clock()
+    health = ConnectionHealth(PluginNotices(), clock)
+    health.connected()
+    clock.t += 1
+    assert health.disconnected(initiated=True) is False
+    assert health.replaced == 0
+
+
+def test_stopping_soon_after_connecting_is_not_counted_as_replaced():
+    plugin = Plugin()
+    client = MagicMock()
+    with patch.dict(sys.modules, _fake_paho(client)):
+        plugin.run()
+    client.on_connect(client, None, None, 0, None)
+    plugin.stop()
+    client.on_disconnect(client, None, None, 0, None)
+    assert plugin.replaced == 0
+
+
 # ── refused login ──────────────────────────────────────────────────────
 
 
@@ -184,11 +345,29 @@ def test_a_refused_login_raises_a_notice_slows_retries_and_a_connect_clears_it()
         plugin.run()
     client.on_connect(client, None, None, 5, None)
     assert connection.LOGIN_REFUSED_CODE in plugin.notices
-    client.reconnect_delay_set.assert_called_with(30, 300)
+    client.reconnect_delay_set.assert_called_once_with(2, 60)
+    # Further refusals leave paho doubling from where it is (setting the
+    # delay again would put it back at 2 s).
+    for _ in range(5):
+        client.on_connect(client, None, None, 5, None)
+    client.reconnect_delay_set.assert_called_once_with(2, 60)
     assert plugin.connects == 0
     client.on_connect(client, None, None, 0, None)
     assert connection.LOGIN_REFUSED_CODE not in plugin.notices
     client.reconnect_delay_set.assert_called_with(1, 120)
+    # A new run of refusals starts again at 2 s.
+    client.reconnect_delay_set.reset_mock()
+    client.on_connect(client, None, None, 5, None)
+    client.reconnect_delay_set.assert_called_once_with(2, 60)
+
+
+def test_refused_logins_back_off_like_the_rust_sdk():
+    """2 s doubling to a minute, reset by an accepted connect."""
+    health = ConnectionHealth(PluginNotices(), Clock())
+    waits = [health.login_refused("x") for _ in range(8)]
+    assert waits == [2, 4, 8, 16, 32, 60, 60, 60]
+    health.connected()
+    assert health.login_refused("x") == 2
 
 
 # ── dropped commands ───────────────────────────────────────────────────
