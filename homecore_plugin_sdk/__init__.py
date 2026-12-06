@@ -1,4 +1,4 @@
-"""homecore_plugin_sdk — Python SDK for HomeCore device plugins.
+"""homecore_plugin_sdk — Python SDK for homeCore device plugins.
 
 Provides :class:`PluginBase`, a base class that handles broker connection,
 device registration, and state publishing.  Subclass it to implement a plugin:
@@ -60,6 +60,8 @@ from .alerts import (
     PluginAlertKind,
 )
 from .capabilities import Action, Capabilities, Concurrency, ItemOp, RequiresRole
+from . import connection as connection
+from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError, instance_id
 from .notices import NoticeLevel, PluginNotice, PluginNotices
 from .persistence import DeviceTracker, ReconcileReport, scoped_snapshot_path
 from . import ui as ui
@@ -98,12 +100,16 @@ __all__ = [
     "ApiAccess",
     # Device persistence
     "ReconcileReport",
+    # Connection health
+    "DuplicatePluginError",
+    "INSTANCE_ID",
+    "instance_id",
 ]
 
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.6"
+SDK_VERSION = "0.5.7"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -111,6 +117,27 @@ SDK_VERSION = "0.5.6"
 PROTOCOL_VERSION = "0.1.5"
 
 logger = logging.getLogger(__name__)
+
+#: paho's reconnect delays (min, max seconds): its defaults, and the pace
+#: while the broker refuses the login: 2 s doubling to a minute, as the Rust
+#: SDK does. paho doubles from min itself and starts again at min after an
+#: accepted CONNACK or a reconnect_delay_set.
+_RECONNECT_DELAY = (1, 120)
+_REFUSED_RECONNECT_DELAY = (
+    connection.REFUSED_BACKOFF_START_S,
+    connection.REFUSED_BACKOFF_MAX_S,
+)
+
+
+def _refresh_instance_id_after_fork() -> None:
+    """Keep this module's INSTANCE_ID the forked child's own (connection
+    refreshes its copy in a hook registered before this one)."""
+    global INSTANCE_ID
+    INSTANCE_ID = connection.INSTANCE_ID
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_refresh_instance_id_after_fork)
 
 
 def _u64(v: Any, default: int) -> int:
@@ -141,7 +168,7 @@ class ApiAccess:
 
 
 class PluginBase(ABC):
-    """Base class for HomeCore plugins written in Python.
+    """Base class for homeCore plugins written in Python.
 
     Subclasses must set :attr:`PLUGIN_ID` and implement :meth:`on_command`.
     Call :meth:`run` to connect and enter the event loop.
@@ -204,6 +231,16 @@ class PluginBase(ABC):
         # REST access from core, once it has sent it (see on_api_access).
         self._api_access: ApiAccess | None = None
         self._api_access_ready = threading.Event()
+
+        # Connects, replaced connections and a refused login, for the
+        # heartbeat and the connection notices.
+        self._connection = ConnectionHealth(self.notices)
+        self._dropped_commands = 0
+        self._dropped_lock = threading.Lock()
+        # Free-form, plugin-specific facts for whoever is troubleshooting,
+        # sent on every heartbeat. See set_diagnostic.
+        self._diagnostics: dict[str, Any] = {}
+        self._diagnostics_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -303,7 +340,7 @@ class PluginBase(ABC):
     ) -> None:
         """Publish a full device state update (retained, QoS 1).
 
-        :param device_id: The canonical HomeCore device identifier.
+        :param device_id: The canonical homeCore device identifier.
         :param state: Dict of attribute names → values.
         :param change: Optional ``_hc.change`` provenance payload.
         """
@@ -326,7 +363,7 @@ class PluginBase(ABC):
 
         Use this for high-frequency sensors that send diffs rather than full state blobs.
 
-        :param device_id: The canonical HomeCore device identifier.
+        :param device_id: The canonical homeCore device identifier.
         :param patch: Dict of attributes to merge into the current state.
         :param change: Optional ``_hc.change`` provenance payload.
         """
@@ -346,7 +383,7 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a full state update caused by a HomeCore command."""
+        """Publish a full state update caused by a homeCore command."""
         self.publish_state(
             device_id,
             state,
@@ -364,7 +401,7 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a partial state update caused by a HomeCore command."""
+        """Publish a partial state update caused by a homeCore command."""
         self.publish_state_partial(
             device_id,
             patch,
@@ -446,7 +483,7 @@ class PluginBase(ABC):
         """Register a device by type name.
 
         Instead of supplying a full capability schema, provide a ``device_type``
-        string that HomeCore resolves against its built-in device-type catalog.
+        string that homeCore resolves against its built-in device-type catalog.
         This is the recommended path for well-known device categories.
 
         Example device types: ``"light"``, ``"switch"``, ``"motion_sensor"``,
@@ -472,10 +509,10 @@ class PluginBase(ABC):
         self._track_device(device_id)
 
     def unregister_device(self, device_id: str) -> None:
-        """Retire a device from HomeCore.
+        """Retire a device from homeCore.
 
         Clears retained state/availability/schema topics and then publishes a
-        plugin-scoped unregister message so HomeCore deletes the stored device.
+        plugin-scoped unregister message so homeCore deletes the stored device.
         """
         self._publish(f"homecore/devices/{device_id}/state", "", qos=1, retain=True)
         self._publish(
@@ -537,6 +574,93 @@ class PluginBase(ABC):
         """
         topic = f"homecore/plugins/{self.PLUGIN_ID}/status"
         self._publish(topic, status, qos=1, retain=True)
+
+    def publish_command_result(
+        self,
+        device_id: str,
+        ok: bool,
+        code: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Say how a command to *device_id* went, once you have acted on it.
+
+        Publishes ``{"ok", "code"?, "message"?}`` to
+        ``homecore/devices/{device_id}/cmd/result`` (QoS 1, not retained).
+        homeCore matches it to the latest unconfirmed command to that device:
+        ``ok=False`` marks the command failed, with *message* shown to the
+        operator; ``ok=True`` confirms it even when the device's state did not
+        change. Optional — a state update after the command also confirms it.
+
+        :param code: Short machine-readable reason, e.g. ``"unreachable"``.
+        :param message: Plain-language explanation for the operator.
+        """
+        result: dict[str, Any] = {"ok": bool(ok)}
+        if code is not None:
+            result["code"] = code
+        if message is not None:
+            result["message"] = message
+        self._publish(
+            f"homecore/devices/{device_id}/cmd/result",
+            json.dumps(result),
+            qos=1,
+            retain=False,
+        )
+
+    def dropped_command(self) -> int:
+        """Count a command this plugin received but could not queue or handle.
+
+        Call it wherever a command is thrown away — a full queue, a device
+        that isn't ready — so the heartbeat's ``dropped_commands`` tells the
+        operator commands are being lost. The SDK calls it itself when
+        :meth:`on_command` raises. Returns the new total.
+        """
+        with self._dropped_lock:
+            self._dropped_commands += 1
+            return self._dropped_commands
+
+    @property
+    def dropped_commands(self) -> int:
+        """Commands dropped since the process started."""
+        with self._dropped_lock:
+            return self._dropped_commands
+
+    @property
+    def connects(self) -> int:
+        """Accepted broker connections since the process started (1 = never
+        reconnected)."""
+        return self._connection.connects
+
+    @property
+    def replaced(self) -> int:
+        """Connections that ended within 5 s of being accepted — most likely
+        knocked off by another client using this plugin's id."""
+        return self._connection.replaced
+
+    def set_diagnostic(self, key: str, value: Any) -> None:
+        """Set one entry of the heartbeat's ``diagnostics`` (``None`` removes it).
+
+        Free-form, plugin-specific facts that help someone troubleshoot from a
+        distance: when the plugin last heard from its hub, whether its event
+        stream is up. homeCore passes them through unchanged and shows them on
+        the plugin's page. Values must be JSON-serialisable. They go out with
+        the next heartbeat.
+        """
+        with self._diagnostics_lock:
+            if value is None:
+                self._diagnostics.pop(key, None)
+            else:
+                self._diagnostics[key] = value
+
+    def set_diagnostics(self, diagnostics: dict[str, Any]) -> None:
+        """Replace the whole ``diagnostics`` object."""
+        with self._diagnostics_lock:
+            self._diagnostics = dict(diagnostics)
+
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        """A copy of what the next heartbeat will carry as ``diagnostics``."""
+        with self._diagnostics_lock:
+            return dict(self._diagnostics)
 
     def register_device_full(
         self,
@@ -775,6 +899,8 @@ class PluginBase(ABC):
             self._publish_heartbeat()
 
     def _publish_heartbeat(self) -> None:
+        # Let a quiet spell clear connection_replaced before it is reported.
+        self._connection.tick()
         device_count = len(self._devices)
         hb = {
             "timestamp": self._iso_now(),
@@ -787,7 +913,17 @@ class PluginBase(ABC):
             # merges, so a cleared condition disappears on its own and there is
             # nothing to expire.
             "notices": self.notices.to_wire(),
+            # Who this is, so two copies of one plugin can be told apart.
+            "instance_id": instance_id(),
+            "pid": os.getpid(),
+            "connects": self._connection.connects,
+            "replaced": self._connection.replaced,
+            "dropped_commands": self.dropped_commands,
         }
+        # Left out when there is nothing to say, as the Rust SDK does.
+        diagnostics = self.diagnostics
+        if diagnostics:
+            hb["diagnostics"] = diagnostics
         self._publish(
             f"homecore/plugins/{self.PLUGIN_ID}/heartbeat",
             json.dumps(hb),
@@ -957,7 +1093,7 @@ class PluginBase(ABC):
         """
 
     def extract_command_change(self, command_payload: dict) -> dict | None:
-        """Extract ``_hc.command`` metadata from a decoded HomeCore command payload."""
+        """Extract ``_hc.command`` metadata from a decoded homeCore command payload."""
         if not isinstance(command_payload, dict):
             return None
         hc = command_payload.get("_hc")
@@ -974,7 +1110,7 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> dict:
-        """Resolve a command payload into a concrete HomeCore-originated change."""
+        """Resolve a command payload into a concrete homeCore-originated change."""
         return self.extract_command_change(command_payload) or {
             "changed_at": self._iso_now(),
             "kind": "homecore",
@@ -986,13 +1122,36 @@ class PluginBase(ABC):
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        """Connect to the broker and block until interrupted."""
+        """Connect to the broker and block until interrupted.
+
+        Raises :class:`DuplicatePluginError` when this process is already
+        connected to the same broker with the same plugin id (this plugin
+        included): two clients with one id knock each other off the broker
+        every few seconds.
+
+        A plugin runs once: after :meth:`stop` this raises ``RuntimeError``;
+        create a new instance to run again.
+        """
+        if self._stopping:
+            raise RuntimeError(
+                f"Plugin {self.PLUGIN_ID} has been stopped and cannot run again; "
+                "create a new instance to run it again."
+            )
         supervised.watch(self.PLUGIN_ID)
         try:
             import paho.mqtt.client as mqtt
         except ImportError as exc:
             raise ImportError("paho-mqtt is required: pip install paho-mqtt") from exc
 
+        host, port = self.broker_host, self.broker_port
+        connection.claim_id(self.PLUGIN_ID, host, port)
+        try:
+            self._run(mqtt)
+        finally:
+            connection.release_id(self.PLUGIN_ID, host, port)
+
+    def _run(self, mqtt: Any) -> None:
+        """The body of :meth:`run`, once the id is claimed."""
         # VERSION2 explicitly. paho 2.x still defaults to VERSION1 for
         # backwards compatibility, and its callbacks take different arguments —
         # on_connect gets 4 rather than 5. Without this the connect callback
@@ -1019,6 +1178,8 @@ class PluginBase(ABC):
                 logger.info(
                     "Connected to broker at %s:%s", self.broker_host, self.broker_port
                 )
+                self._connection.connected()
+                c.reconnect_delay_set(*_RECONNECT_DELAY)
                 # Re-subscribe to the devices we already knew about. On a
                 # reconnect the broker has forgotten our subscriptions, and
                 # on_connect may register the same devices again — which is
@@ -1033,13 +1194,34 @@ class PluginBase(ABC):
                     self._publish_capabilities()
                 self.on_connect()
             else:
-                logger.error("Broker connection refused: reason_code=%s", reason_code)
+                wait = self._connection.login_refused(str(reason_code))
+                logger.error(
+                    "Broker refused the login (reason_code=%s); retrying in %ss",
+                    reason_code,
+                    wait,
+                )
+                # Keep trying, but not at full speed against a broker that
+                # will keep saying no: 2 s doubling to a minute. Set once per
+                # run of refusals; setting it again would put paho back at
+                # the start instead of letting it double.
+                if self._connection.refused_streak == 1:
+                    c.reconnect_delay_set(*_REFUSED_RECONNECT_DELAY)
 
         def _on_message(c, userdata, msg):
             self._on_message_handler(msg)
 
         def _on_disconnect(c, userdata, flags, reason_code, properties):
-            if reason_code != 0:
+            # A disconnect stop() asked for is not another client taking our
+            # place, however soon after connecting it comes.
+            if self._connection.disconnected(initiated=self._stopping):
+                logger.warning(
+                    "Disconnected within %ss of connecting (reason_code=%s): another "
+                    "client with the id %s may be taking this one's place",
+                    connection.REPLACED_WITHIN_S,
+                    reason_code,
+                    self.PLUGIN_ID,
+                )
+            elif reason_code != 0:
                 logger.warning("Disconnected from broker (reason_code=%s); will reconnect", reason_code)
 
         client.on_connect = _on_connect
@@ -1088,7 +1270,15 @@ class PluginBase(ABC):
                 payload = json.loads(msg.payload)
             except (json.JSONDecodeError, ValueError):
                 payload = {"raw": msg.payload.decode(errors="replace")}
-            self.on_command(device_id, payload)
+            try:
+                self.on_command(device_id, payload)
+            except Exception:  # noqa: BLE001 - one bad command must not end the loop
+                total = self.dropped_command()
+                logger.exception(
+                    "on_command failed for %s; command dropped (%d dropped so far)",
+                    device_id,
+                    total,
+                )
             return
 
         # State of a device owned by someone else, for cross-device consumers:
