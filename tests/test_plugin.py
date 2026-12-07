@@ -556,7 +556,8 @@ class TestCapabilityActions(unittest.TestCase):
             plugin._on_message_handler(_manage_msg("boom"))
         resp = _responses(mock)[-1]
         self.assertEqual(resp["status"], "error")
-        self.assertIn("handler exploded", resp["error"])
+        self.assertEqual(resp["request_id"], "r1")
+        self.assertEqual(resp["error"], "the plugin failed while handling boom")
 
     def test_builtin_ping_still_works(self):
         plugin, mock = self._plugin([Action(id="immediate", label="Do it")])
@@ -1743,3 +1744,135 @@ class TestHeartbeatAcrossReconnects(unittest.TestCase):
         plugin.stop()
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# A management handler that raises still gets a reply
+# ──────────────────────────────────────────────────────────────────────────
+
+
+class TestManagementHandlerRaises(unittest.TestCase):
+    """Without a reply core waits out its own timeout; and the exception must
+    not reach paho, whose loop re-raises callback exceptions and ends."""
+
+    def _plugin(self, actions=()):
+        plugin = ActionPlugin(broker_host="127.0.0.1", broker_port=1883)
+        mock = _attach_mock_client(plugin)
+        plugin.enable_management(
+            interval_secs=3600, capabilities=Capabilities(actions=list(actions))
+        )
+        return plugin, mock
+
+    def _raises_then_answers(self, plugin, mock, action, **extra):
+        """*action* raises; its reply is the error, then a ping is answered."""
+        with self.assertLogs("homecore_plugin_sdk", level="ERROR") as logs:
+            plugin._on_message_handler(_manage_msg(action, request_id="bad", **extra))
+        # Logged with its traceback, not just a line.
+        self.assertTrue(any(r.exc_info for r in logs.records), logs.output)
+        resp = _responses(mock)[-1]
+        self.assertEqual(
+            resp,
+            {
+                "request_id": "bad",
+                "status": "error",
+                "error": f"the plugin failed while handling {action}",
+            },
+        )
+        plugin._on_message_handler(_manage_msg("ping", request_id="next"))
+        self.assertEqual(
+            _responses(mock)[-1], {"request_id": "next", "status": "ok"}
+        )
+
+    def test_an_action_that_raises(self):
+        plugin, mock = self._plugin([Action(id="boom", label="Boom")])
+        self._raises_then_answers(plugin, mock, "boom")
+        plugin._on_message_handler(_manage_msg("immediate", request_id="i", v=1))
+        self.assertEqual(_responses(mock)[-1]["echo"], {"v": 1})
+
+    def test_an_action_taking_caller_that_raises(self):
+        class P(ConcretePlugin):
+            def on_action(self, action, params, ctx=None, caller=None):
+                raise ValueError("nope")
+
+        plugin = P(broker_host="127.0.0.1", broker_port=1883)
+        mock = _attach_mock_client(plugin)
+        plugin.enable_management(interval_secs=3600)
+        self._raises_then_answers(plugin, mock, "anything")
+
+    def test_on_set_config_that_raises(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+            plugin, mock = self._plugin()
+            plugin._config_path = f.name
+
+            def bad(_cfg):
+                raise RuntimeError("cannot write that")
+
+            plugin.on_set_config = bad
+            self._raises_then_answers(
+                plugin, mock, "set_config", config={"demo": {"value": 1}}
+            )
+
+    def test_on_api_access_that_raises_is_still_ok(self):
+        """Unlike the others: the grant was kept, and an error reply makes core
+        delete the key (deliver_grant), as Rust's dispatch_api_access avoids."""
+        plugin, mock = self._plugin()
+
+        def bad(url, key, scopes):
+            raise RuntimeError("client build failed")
+
+        plugin.on_api_access = bad
+        with self.assertLogs("homecore_plugin_sdk", level="ERROR") as logs:
+            plugin._on_message_handler(
+                _manage_msg("api_access", request_id="a", url="http://c/api/v1", key="k")
+            )
+        self.assertTrue(any(r.exc_info for r in logs.records), logs.output)
+        self.assertEqual(_responses(mock)[-1], {"request_id": "a", "status": "ok"})
+        self.assertEqual(plugin.api_access.url, "http://c/api/v1")
+
+    def test_a_streaming_action_that_raises_ends_its_stream(self):
+        class P(ConcretePlugin):
+            def on_action(self, action, params, ctx=None):
+                raise RuntimeError("stream blew up")
+
+        plugin = P(broker_host="127.0.0.1", broker_port=1883)
+        mock = _attach_mock_client(plugin)
+        plugin.enable_management(
+            interval_secs=3600,
+            capabilities=Capabilities(
+                actions=[Action(id="scan", label="Scan", stream=True)]
+            ),
+        )
+        with self.assertLogs("homecore_plugin_sdk", level="ERROR") as logs:
+            plugin._on_message_handler(_manage_msg("scan", request_id="s9"))
+            for t in threading.enumerate():
+                if t.name.startswith("hc-action-"):
+                    t.join(timeout=5)
+        self.assertTrue(any(r.exc_info for r in logs.records), logs.output)
+        self.assertEqual(_responses(mock)[0]["status"], "accepted")
+        events = _stream_events(mock)
+        self.assertEqual(events[-1]["stage"], "error")
+        self.assertIn("stream blew up", events[-1]["message"])
+        self.assertEqual(plugin._active_streams, {})
+        plugin._on_message_handler(_manage_msg("ping", request_id="next"))
+        self.assertEqual(_responses(mock)[-1]["status"], "ok")
+
+    def test_a_stream_whose_final_publish_fails_still_leaves_the_registry(self):
+        plugin, mock = self._plugin(
+            [Action(id="silent", label="Silent", stream=True)]
+        )
+        real = plugin._publish
+
+        def flaky(topic, payload, qos=0, retain=False):
+            if "/commands/" in topic:
+                raise OSError("broker gone")
+            real(topic, payload, qos=qos, retain=retain)
+
+        plugin._publish = flaky
+        with self.assertLogs("homecore_plugin_sdk", level="ERROR"):
+            plugin._on_message_handler(_manage_msg("silent", request_id="s1"))
+            for t in threading.enumerate():
+                if t.name.startswith("hc-action-"):
+                    t.join(timeout=5)
+        self.assertEqual(plugin._active_streams, {})
+

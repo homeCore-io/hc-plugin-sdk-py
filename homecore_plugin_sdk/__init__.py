@@ -1090,6 +1090,7 @@ class PluginBase(ABC):
 
         Only for cross-device consumers. Devices this plugin owns arrive
         through :meth:`on_command` instead.
+
         """
 
     def extract_command_change(self, command_payload: dict) -> dict | None:
@@ -1328,14 +1329,27 @@ class PluginBase(ABC):
 
     def _handle_manage_cmd(self, msg: Any) -> None:
         """Process a management command message."""
-        resp_topic = f"homecore/plugins/{self.PLUGIN_ID}/manage/response"
         try:
             payload = json.loads(msg.payload)
         except (json.JSONDecodeError, ValueError):
             return
         action = payload.get("action")
         request_id = payload.get("request_id")
+        try:
+            self._route_manage_cmd(action, request_id, payload)
+        except Exception:  # noqa: BLE001 - a plugin bug must not kill the loop
+            # A handler that raises (on_action, on_set_config) still answers,
+            # or core waits out its own timeout for a reply that never comes.
+            logger.exception(
+                "management handler for %s raised (request_id=%s)", action, request_id
+            )
+            self._respond(
+                request_id, error=f"the plugin failed while handling {action}"
+            )
 
+    def _route_manage_cmd(self, action: Any, request_id: Any, payload: dict) -> None:
+        """Answer one management command; :meth:`_handle_manage_cmd` catches."""
+        resp_topic = f"homecore/plugins/{self.PLUGIN_ID}/manage/response"
         if action == "ping":
             self._publish(
                 resp_topic,
@@ -1519,15 +1533,11 @@ class PluginBase(ABC):
             self._start_stream(declared, request_id, params, caller)
             return
 
-        try:
-            if self._on_action_takes_caller():
-                result = self.on_action(action, params, None, caller=caller)
-            else:
-                result = self.on_action(action, params, None)
-        except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
-            logger.exception("action %s raised", action)
-            self._respond(request_id, error=f"action failed: {exc}")
-            return
+        # Raising here is answered as an error by _handle_manage_cmd.
+        if self._on_action_takes_caller():
+            result = self.on_action(action, params, None, caller=caller)
+        else:
+            result = self.on_action(action, params, None)
 
         if result is None:
             self._respond(request_id, error=f"unknown action: {action}")
@@ -1591,9 +1601,14 @@ class PluginBase(ABC):
             finally:
                 # Guarantees exactly one terminal stage even if the handler
                 # returned without emitting one, then clears the retained topic.
-                ctx._finalize(error)
-                with self._streams_lock:
-                    self._active_streams.pop(request_id, None)
+                # The entry goes even if that publish fails.
+                try:
+                    ctx._finalize(error)
+                except Exception:  # noqa: BLE001
+                    logger.exception("could not end the stream for %s", declared.id)
+                finally:
+                    with self._streams_lock:
+                        self._active_streams.pop(request_id, None)
 
         # Distinct prefix so a caller (or a test) can find live action threads
         # without also matching the heartbeat thread, which never exits.
