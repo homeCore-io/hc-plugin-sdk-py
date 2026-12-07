@@ -128,6 +128,9 @@ _REFUSED_RECONNECT_DELAY = (
     connection.REFUSED_BACKOFF_MAX_S,
 )
 
+#: The most of an exception's message a management error reply carries.
+_MAX_ERROR_DETAIL = 500
+
 
 def _refresh_instance_id_after_fork() -> None:
     """Keep this module's INSTANCE_ID the forked child's own (connection
@@ -1090,6 +1093,15 @@ class PluginBase(ABC):
 
         Only for cross-device consumers. Devices this plugin owns arrive
         through :meth:`on_command` instead.
+
+        **Retained or live.** Add a ``retain`` keyword to your override
+        (``def on_state(self, device_id, state, retain=False)``) and the SDK
+        passes the MQTT retain flag: ``True`` when the broker delivered the
+        state it had stored because this plugin (re)subscribed — at start or
+        after a reconnect — and ``False`` for a report the device has just
+        made. A retained state can be hours old, so a consumer that judges how
+        fresh a reading is should not take its arrival as a new report.
+        Overrides without one are called as before.
         """
 
     def extract_command_change(self, command_payload: dict) -> dict | None:
@@ -1294,7 +1306,13 @@ class PluginBase(ABC):
             except (json.JSONDecodeError, ValueError):
                 return
             if isinstance(state, dict):
-                self.on_state(parts[2], state)
+                try:
+                    if self._on_state_takes_retain():
+                        self.on_state(parts[2], state, retain=bool(msg.retain))
+                    else:
+                        self.on_state(parts[2], state)
+                except Exception:  # noqa: BLE001 - one bad state must not end the loop
+                    logger.exception("on_state failed for %s", parts[2])
             return
 
         # Management commands: homecore/plugins/{plugin_id}/manage/cmd
@@ -1328,14 +1346,33 @@ class PluginBase(ABC):
 
     def _handle_manage_cmd(self, msg: Any) -> None:
         """Process a management command message."""
-        resp_topic = f"homecore/plugins/{self.PLUGIN_ID}/manage/response"
         try:
             payload = json.loads(msg.payload)
         except (json.JSONDecodeError, ValueError):
             return
         action = payload.get("action")
         request_id = payload.get("request_id")
+        try:
+            self._route_manage_cmd(action, request_id, payload)
+        except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
+            # A handler that raises and has no reply of its own (on_set_config)
+            # still answers, or core waits out its timeout for a reply that
+            # never comes. Raising is how a Python handler reports a failure,
+            # so the reply carries the message.
+            logger.exception(
+                "management handler for %s raised (request_id=%s)", action, request_id
+            )
+            detail = str(exc)
+            if len(detail) > _MAX_ERROR_DETAIL:
+                detail = detail[: _MAX_ERROR_DETAIL - 1] + "…"
+            self._respond(
+                request_id,
+                error=f"the plugin failed while handling {action}: {detail}",
+            )
 
+    def _route_manage_cmd(self, action: Any, request_id: Any, payload: dict) -> None:
+        """Answer one management command; :meth:`_handle_manage_cmd` catches."""
+        resp_topic = f"homecore/plugins/{self.PLUGIN_ID}/manage/response"
         if action == "ping":
             self._publish(
                 resp_topic,
@@ -1549,6 +1586,21 @@ class PluginBase(ABC):
             for p in sig.parameters.values()
         )
 
+    def _on_state_takes_retain(self) -> bool:
+        """Whether this plugin's :meth:`on_state` accepts ``retain=``.
+
+        Older plugins override it with ``(device_id, state)``; they keep
+        working, they just do not hear whether a state was retained.
+        """
+        try:
+            sig = inspect.signature(self.on_state)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            p.name == "retain" or p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+
     def _start_stream(
         self,
         declared: Action,
@@ -1591,9 +1643,14 @@ class PluginBase(ABC):
             finally:
                 # Guarantees exactly one terminal stage even if the handler
                 # returned without emitting one, then clears the retained topic.
-                ctx._finalize(error)
-                with self._streams_lock:
-                    self._active_streams.pop(request_id, None)
+                # The entry goes even if that publish fails.
+                try:
+                    ctx._finalize(error)
+                except Exception:  # noqa: BLE001
+                    logger.exception("could not end the stream for %s", declared.id)
+                finally:
+                    with self._streams_lock:
+                        self._active_streams.pop(request_id, None)
 
         # Distinct prefix so a caller (or a test) can find live action threads
         # without also matching the heartbeat thread, which never exits.
