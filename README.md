@@ -448,6 +448,13 @@ def on_state(self, device_id, state):
     self.recompute(device_id, state)
 ```
 
+To tell a broker's *retained* copy from a new report, add a `retain` keyword:
+`def on_state(self, device_id, state, retain=False)`. It is `True` when the
+broker redelivered the state it had stored because this plugin (re)subscribed,
+at start or after a reconnect, and `False` for a live report. A retained state
+can be hours old, so don't count its arrival as a fresh reading. Overrides
+without `retain` are called as before.
+
 This needs a broader broker ACL than a normal plugin:
 `allow_sub = ["homecore/devices/+/state"]`.
 
@@ -548,7 +555,7 @@ caused the change, so the UI and the audit log can say so.
 | `on_connect()` | Connected. Register devices, enable management |
 | `on_command(device_id, payload)` | A command for one of your devices |
 | `on_action(action, params, ctx=None, caller=None)` | A capability action; `caller` is optional |
-| `on_state(device_id, state)` | A device you subscribed to changed |
+| `on_state(device_id, state, retain=False)` | A device you subscribed to changed; `retain` is optional |
 | `on_set_config(config)` | A structured config write |
 | `on_api_access(url, key, scopes)` | homeCore sent REST access (every start) |
 | `on_stop()` | Stopping. Leave what you control safe |

@@ -1091,6 +1091,14 @@ class PluginBase(ABC):
         Only for cross-device consumers. Devices this plugin owns arrive
         through :meth:`on_command` instead.
 
+        **Retained or live.** Add a ``retain`` keyword to your override
+        (``def on_state(self, device_id, state, retain=False)``) and the SDK
+        passes the MQTT retain flag: ``True`` when the broker delivered the
+        state it had stored because this plugin (re)subscribed — at start or
+        after a reconnect — and ``False`` for a report the device has just
+        made. A retained state can be hours old, so a consumer that judges how
+        fresh a reading is should not take its arrival as a new report.
+        Overrides without one are called as before.
         """
 
     def extract_command_change(self, command_payload: dict) -> dict | None:
@@ -1295,7 +1303,13 @@ class PluginBase(ABC):
             except (json.JSONDecodeError, ValueError):
                 return
             if isinstance(state, dict):
-                self.on_state(parts[2], state)
+                try:
+                    if self._on_state_takes_retain():
+                        self.on_state(parts[2], state, retain=bool(msg.retain))
+                    else:
+                        self.on_state(parts[2], state)
+                except Exception:  # noqa: BLE001 - one bad state must not end the loop
+                    logger.exception("on_state failed for %s", parts[2])
             return
 
         # Management commands: homecore/plugins/{plugin_id}/manage/cmd
@@ -1556,6 +1570,21 @@ class PluginBase(ABC):
             return False
         return any(
             p.name == "caller" or p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+
+    def _on_state_takes_retain(self) -> bool:
+        """Whether this plugin's :meth:`on_state` accepts ``retain=``.
+
+        Older plugins override it with ``(device_id, state)``; they keep
+        working, they just do not hear whether a state was retained.
+        """
+        try:
+            sig = inspect.signature(self.on_state)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            p.name == "retain" or p.kind is inspect.Parameter.VAR_KEYWORD
             for p in sig.parameters.values()
         )
 

@@ -1876,3 +1876,62 @@ class TestManagementHandlerRaises(unittest.TestCase):
                     t.join(timeout=5)
         self.assertEqual(plugin._active_streams, {})
 
+
+# ──────────────────────────────────────────────────────────────────────────
+# on_state and the MQTT retain flag
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _state_msg(device_id: str, state: dict, retain: bool) -> MagicMock:
+    msg = _make_msg(f"homecore/devices/{device_id}/state", json.dumps(state).encode())
+    msg.retain = retain
+    return msg
+
+
+class TestOnStateRetain(unittest.TestCase):
+    def test_an_old_style_on_state_is_called_as_before(self):
+        seen = []
+
+        class Old(ConcretePlugin):
+            def on_state(self, device_id, state):
+                seen.append((device_id, state))
+
+        plugin = Old(broker_host="127.0.0.1", broker_port=1883)
+        plugin._on_message_handler(_state_msg("sensor.a", {"t": 20}, retain=True))
+        plugin._on_message_handler(_state_msg("sensor.a", {"t": 21}, retain=False))
+        self.assertEqual(seen, [("sensor.a", {"t": 20}), ("sensor.a", {"t": 21})])
+
+    def test_on_state_with_retain_hears_the_flag(self):
+        seen = []
+
+        class New(ConcretePlugin):
+            def on_state(self, device_id, state, retain=False):
+                seen.append((device_id, state, retain))
+
+        plugin = New(broker_host="127.0.0.1", broker_port=1883)
+        plugin._on_message_handler(_state_msg("sensor.a", {"t": 20}, retain=True))
+        plugin._on_message_handler(_state_msg("sensor.a", {"t": 21}, retain=False))
+        self.assertEqual(
+            seen,
+            [("sensor.a", {"t": 20}, True), ("sensor.a", {"t": 21}, False)],
+        )
+
+    def test_on_state_with_kwargs_hears_the_flag(self):
+        seen = []
+
+        class New(ConcretePlugin):
+            def on_state(self, device_id, state, **kw):
+                seen.append(kw)
+
+        plugin = New(broker_host="127.0.0.1", broker_port=1883)
+        plugin._on_message_handler(_state_msg("sensor.a", {"t": 20}, retain=True))
+        self.assertEqual(seen, [{"retain": True}])
+
+    def test_an_on_state_that_raises_does_not_escape(self):
+        class Bad(ConcretePlugin):
+            def on_state(self, device_id, state):
+                raise RuntimeError("bad sensor")
+
+        plugin = Bad(broker_host="127.0.0.1", broker_port=1883)
+        with self.assertLogs("homecore_plugin_sdk", level="ERROR"):
+            plugin._on_message_handler(_state_msg("sensor.a", {"t": 1}, retain=False))
