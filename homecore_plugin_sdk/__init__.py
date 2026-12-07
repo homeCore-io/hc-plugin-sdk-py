@@ -128,6 +128,9 @@ _REFUSED_RECONNECT_DELAY = (
     connection.REFUSED_BACKOFF_MAX_S,
 )
 
+#: The most of an exception's message a management error reply carries.
+_MAX_ERROR_DETAIL = 500
+
 
 def _refresh_instance_id_after_fork() -> None:
     """Keep this module's INSTANCE_ID the forked child's own (connection
@@ -1351,14 +1354,20 @@ class PluginBase(ABC):
         request_id = payload.get("request_id")
         try:
             self._route_manage_cmd(action, request_id, payload)
-        except Exception:  # noqa: BLE001 - a plugin bug must not kill the loop
-            # A handler that raises (on_action, on_set_config) still answers,
-            # or core waits out its own timeout for a reply that never comes.
+        except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
+            # A handler that raises and has no reply of its own (on_set_config)
+            # still answers, or core waits out its timeout for a reply that
+            # never comes. Raising is how a Python handler reports a failure,
+            # so the reply carries the message.
             logger.exception(
                 "management handler for %s raised (request_id=%s)", action, request_id
             )
+            detail = str(exc)
+            if len(detail) > _MAX_ERROR_DETAIL:
+                detail = detail[: _MAX_ERROR_DETAIL - 1] + "…"
             self._respond(
-                request_id, error=f"the plugin failed while handling {action}"
+                request_id,
+                error=f"the plugin failed while handling {action}: {detail}",
             )
 
     def _route_manage_cmd(self, action: Any, request_id: Any, payload: dict) -> None:
@@ -1547,11 +1556,15 @@ class PluginBase(ABC):
             self._start_stream(declared, request_id, params, caller)
             return
 
-        # Raising here is answered as an error by _handle_manage_cmd.
-        if self._on_action_takes_caller():
-            result = self.on_action(action, params, None, caller=caller)
-        else:
-            result = self.on_action(action, params, None)
+        try:
+            if self._on_action_takes_caller():
+                result = self.on_action(action, params, None, caller=caller)
+            else:
+                result = self.on_action(action, params, None)
+        except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
+            logger.exception("action %s raised", action)
+            self._respond(request_id, error=f"action failed: {exc}")
+            return
 
         if result is None:
             self._respond(request_id, error=f"unknown action: {action}")

@@ -557,7 +557,7 @@ class TestCapabilityActions(unittest.TestCase):
         resp = _responses(mock)[-1]
         self.assertEqual(resp["status"], "error")
         self.assertEqual(resp["request_id"], "r1")
-        self.assertEqual(resp["error"], "the plugin failed while handling boom")
+        self.assertEqual(resp["error"], "action failed: handler exploded")
 
     def test_builtin_ping_still_works(self):
         plugin, mock = self._plugin([Action(id="immediate", label="Do it")])
@@ -1763,8 +1763,8 @@ class TestManagementHandlerRaises(unittest.TestCase):
         )
         return plugin, mock
 
-    def _raises_then_answers(self, plugin, mock, action, **extra):
-        """*action* raises; its reply is the error, then a ping is answered."""
+    def _raises_then_answers(self, plugin, mock, action, error, **extra):
+        """*action* raises; its reply is *error*, then a ping is answered."""
         with self.assertLogs("homecore_plugin_sdk", level="ERROR") as logs:
             plugin._on_message_handler(_manage_msg(action, request_id="bad", **extra))
         # Logged with its traceback, not just a line.
@@ -1775,7 +1775,7 @@ class TestManagementHandlerRaises(unittest.TestCase):
             {
                 "request_id": "bad",
                 "status": "error",
-                "error": f"the plugin failed while handling {action}",
+                "error": error,
             },
         )
         plugin._on_message_handler(_manage_msg("ping", request_id="next"))
@@ -1785,7 +1785,9 @@ class TestManagementHandlerRaises(unittest.TestCase):
 
     def test_an_action_that_raises(self):
         plugin, mock = self._plugin([Action(id="boom", label="Boom")])
-        self._raises_then_answers(plugin, mock, "boom")
+        self._raises_then_answers(
+            plugin, mock, "boom", "action failed: handler exploded"
+        )
         plugin._on_message_handler(_manage_msg("immediate", request_id="i", v=1))
         self.assertEqual(_responses(mock)[-1]["echo"], {"v": 1})
 
@@ -1797,7 +1799,7 @@ class TestManagementHandlerRaises(unittest.TestCase):
         plugin = P(broker_host="127.0.0.1", broker_port=1883)
         mock = _attach_mock_client(plugin)
         plugin.enable_management(interval_secs=3600)
-        self._raises_then_answers(plugin, mock, "anything")
+        self._raises_then_answers(plugin, mock, "anything", "action failed: nope")
 
     def test_on_set_config_that_raises(self):
         import tempfile
@@ -1810,8 +1812,31 @@ class TestManagementHandlerRaises(unittest.TestCase):
 
             plugin.on_set_config = bad
             self._raises_then_answers(
-                plugin, mock, "set_config", config={"demo": {"value": 1}}
+                plugin,
+                mock,
+                "set_config",
+                "the plugin failed while handling set_config: cannot write that",
+                config={"demo": {"value": 1}},
             )
+
+    def test_the_message_in_a_reply_is_cut_short(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+            plugin, mock = self._plugin()
+            plugin._config_path = f.name
+
+            def bad(_cfg):
+                raise RuntimeError("x" * 5000)
+
+            plugin.on_set_config = bad
+            with self.assertLogs("homecore_plugin_sdk", level="ERROR"):
+                plugin._on_message_handler(
+                    _manage_msg("set_config", config={"demo": {}})
+                )
+        error = _responses(mock)[-1]["error"]
+        prefix = "the plugin failed while handling set_config: "
+        self.assertTrue(error.startswith(prefix + "xxx"), error[:80])
+        self.assertEqual(len(error), len(prefix) + 500)
 
     def test_on_api_access_that_raises_is_still_ok(self):
         """Unlike the others: the grant was kept, and an error reply makes core
