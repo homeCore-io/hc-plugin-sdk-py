@@ -231,9 +231,9 @@ broker refuses (a broker that checks topics, such as homeCore's Mosquitto
 setup, can) is logged as an error and raises the error notice
 `subscription_refused`, naming the topics: nothing on them would ever reach
 the plugin. Every subscription the SDK makes is checked: command topics,
-`manage/cmd`, and `subscribe_state`. Each connect asks for them again (call
-`subscribe_state` from `on_connect`), and the notice clears once the broker
-accepts them or the plugin unsubscribes. The SDK also sets `TCP_NODELAY` on
+`manage/cmd`, and `subscribe_state`. Each connect asks for them again, and the
+notice clears once the broker accepts them or the plugin unsubscribes. The SDK
+also sets `TCP_NODELAY` on
 the broker socket, so messages sent in quick succession go out at once rather
 than in batches up to 40 ms apart.
 
@@ -456,6 +456,10 @@ def on_connect(self):
 def on_state(self, device_id, state):
     self.recompute(device_id, state)
 ```
+
+A `subscribe_state` holds until `unsubscribe_state`: the SDK asks for it again
+on every connect, so calling it once, from `on_connect`, a worker thread or
+before `run()`, is enough.
 
 To tell a broker's *retained* copy from a new report, add a `retain` keyword:
 `def on_state(self, device_id, state, retain=False)`. It is `True` when the
