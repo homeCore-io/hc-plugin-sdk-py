@@ -226,7 +226,16 @@ keeps taking this plugin's place"); it clears after 5 minutes without one. A
 login the broker refuses raises the error notice `login_refused` and the SDK
 keeps retrying, 2 s after the first refusal and doubling up to a minute
 apart; a successful connect clears it and resets the pace. A disconnect the
-plugin asked for (`stop()`) never counts as replaced.
+plugin asked for (`stop()`) never counts as replaced. A subscription the
+broker refuses (a broker that checks topics, such as homeCore's Mosquitto
+setup, can) is logged as an error and raises the error notice
+`subscription_refused`, naming the topics: nothing on them would ever reach
+the plugin. Every subscription the SDK makes is checked: command topics,
+`manage/cmd`, and `subscribe_state`. Each connect asks for them again (call
+`subscribe_state` from `on_connect`), and the notice clears once the broker
+accepts them or the plugin unsubscribes. The SDK also sets `TCP_NODELAY` on
+the broker socket, so messages sent in quick succession go out at once rather
+than in batches up to 40 ms apart.
 
 **Diagnostics** are free-form facts for someone troubleshooting from a
 distance. homeCore passes them through unchanged and shows them on the

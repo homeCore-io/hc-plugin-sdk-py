@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -68,6 +69,7 @@ from . import ui as ui
 from . import supervised as supervised
 from .ui import PluginUi, UiError, UiSlot
 from .streaming import StreamContext, StreamTerminated
+from .subscriptions import SubscriptionAnswers
 
 __all__ = [
     "PluginBase",
@@ -109,7 +111,7 @@ __all__ = [
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.8"
+SDK_VERSION = "0.5.9"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -238,6 +240,9 @@ class PluginBase(ABC):
         # Connects, replaced connections and a refused login, for the
         # heartbeat and the connection notices.
         self._connection = ConnectionHealth(self.notices)
+        # What the broker answered to each subscription, and the
+        # subscription_refused notice.
+        self._subscriptions = SubscriptionAnswers(self.notices)
         self._dropped_commands = 0
         self._dropped_lock = threading.Lock()
         # Free-form, plugin-specific facts for whoever is troubleshooting,
@@ -719,8 +724,10 @@ class PluginBase(ABC):
 
     def unsubscribe_commands(self, device_id: str) -> None:
         """Stop receiving commands for one device."""
+        topic = f"homecore/devices/{device_id}/cmd"
         if self._client is not None:
-            self._client.unsubscribe(f"homecore/devices/{device_id}/cmd")
+            self._client.unsubscribe(topic)
+        self._subscriptions.forget(topic)
 
     def enable_device_persistence(self, path: str) -> None:
         """Remember across restarts which devices this plugin registered.
@@ -784,12 +791,13 @@ class PluginBase(ABC):
         ``allow_sub = ["homecore/devices/+/state"]``, which is broader than a
         typical plugin's.
         """
-        if self._client is not None:
-            self._client.subscribe(f"homecore/devices/{device_id}/state", qos=1)
+        self._subscribe(f"homecore/devices/{device_id}/state")
 
     def unsubscribe_state(self, device_id: str) -> None:
+        topic = f"homecore/devices/{device_id}/state"
         if self._client is not None:
-            self._client.unsubscribe(f"homecore/devices/{device_id}/state")
+            self._client.unsubscribe(topic)
+        self._subscriptions.forget(topic)
 
     def publish_event(self, event_type: str, payload: dict) -> None:
         """Publish a structured event (QoS 1, not retained).
@@ -837,10 +845,7 @@ class PluginBase(ABC):
             capabilities.plugin_id = self.PLUGIN_ID
             self._capabilities = capabilities
 
-        if self._client is not None:
-            self._client.subscribe(
-                f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd", qos=1
-            )
+        self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
         self._publish_capabilities()
 
         # on_connect runs again after every reconnect, and this is called from
@@ -1191,18 +1196,17 @@ class PluginBase(ABC):
                     "Connected to broker at %s:%s", self.broker_host, self.broker_port
                 )
                 self._connection.connected()
+                self._subscriptions.connected()
                 c.reconnect_delay_set(*_RECONNECT_DELAY)
                 # Re-subscribe to the devices we already knew about. On a
                 # reconnect the broker has forgotten our subscriptions, and
                 # on_connect may register the same devices again — which is
                 # idempotent, but this covers a plugin that registers lazily.
                 for device_id in sorted(self._devices.snapshot()):
-                    client.subscribe(f"homecore/devices/{device_id}/cmd", qos=1)
+                    self._subscribe(f"homecore/devices/{device_id}/cmd")
                 self._republish_alerts()
                 if self._management_enabled:
-                    client.subscribe(
-                        f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd", qos=1
-                    )
+                    self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
                     self._publish_capabilities()
                 self.on_connect()
             else:
@@ -1222,7 +1226,17 @@ class PluginBase(ABC):
         def _on_message(c, userdata, msg):
             self._on_message_handler(msg)
 
+        def _on_subscribe(c, userdata, mid, reason_codes, properties):
+            self._subscriptions.answered(mid, reason_codes)
+
+        def _on_socket_open(c, userdata, sock):
+            # A new socket, so a new connection: answers still owed on the
+            # last one will not come.
+            self._subscriptions.connection_lost()
+            _set_nodelay(sock)
+
         def _on_disconnect(c, userdata, flags, reason_code, properties):
+            self._subscriptions.connection_lost()
             # A disconnect stop() asked for is not another client taking our
             # place, however soon after connecting it comes.
             if self._connection.disconnected(initiated=self._stopping):
@@ -1239,6 +1253,8 @@ class PluginBase(ABC):
         client.on_connect = _on_connect
         client.on_message = _on_message
         client.on_disconnect = _on_disconnect
+        client.on_subscribe = _on_subscribe
+        client.on_socket_open = _on_socket_open
 
         # SIGTERM is how homeCore and a plugin runtime stop a plugin. Python's
         # default ends the process on the spot, leaving every device "online"
@@ -1695,13 +1711,37 @@ class PluginBase(ABC):
         """
         new = device_id not in self._devices
         self._devices.add(device_id)
-        if new and self._client is not None:
-            self._client.subscribe(f"homecore/devices/{device_id}/cmd", qos=1)
+        if new:
+            self._subscribe(f"homecore/devices/{device_id}/cmd")
+
+    def _subscribe(self, topic: str) -> None:
+        """Subscribe (QoS 1), keeping the topic so a refusal by the broker
+        is logged and raised as the ``subscription_refused`` notice rather
+        than going unnoticed."""
+        if self._client is not None:
+            self._subscriptions.subscribe(self._client, topic, qos=1)
 
     def _iso_now(self) -> str:
         from datetime import datetime, timezone
 
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _set_nodelay(sock: Any) -> None:
+    """Turn off Nagle's algorithm on the broker connection.
+
+    Without it, messages sent faster than about 20 a second wait in batches
+    for up to 40 ms: Nagle holds each small write until the last one is
+    acknowledged, and the broker delays its ACK. paho opens a new socket on
+    every reconnect, so this runs for each.
+    """
+    # paho's websocket wrapper keeps the TCP socket in `_socket`.
+    sock = getattr(sock, "_socket", sock)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError) as exc:
+        # A Unix socket has no Nagle to turn off.
+        logger.debug("TCP_NODELAY not set on the broker socket: %s", exc)
 
 
 class MqttLogHandler(logging.Handler):
