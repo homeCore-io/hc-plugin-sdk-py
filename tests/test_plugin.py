@@ -422,6 +422,19 @@ class TestNotices(unittest.TestCase):
         plugin.notices.set([PluginNotice.info("fresh", "current")])
         self.assertEqual([n.code for n in plugin.notices.snapshot()], ["fresh"])
 
+    def test_setting_its_notices_keeps_the_sdks_own(self):
+        """The SDK raises subscription_refused only when the broker answers;
+        a plugin replacing its own notices must not wipe it meanwhile."""
+        plugin = _make_plugin()
+        plugin.notices.raise_(PluginNotice.error("subscription_refused", "refused"))
+        plugin.notices.raise_(PluginNotice.warning("stale", "left over"))
+        plugin.notices.set([PluginNotice.info("fresh", "current")])
+        codes = sorted(n.code for n in plugin.notices.snapshot())
+        self.assertEqual(codes, ["fresh", "subscription_refused"])
+        plugin.notices.clear_all()
+        codes = [n.code for n in plugin.notices.snapshot()]
+        self.assertEqual(codes, ["subscription_refused"])
+
     def test_heartbeat_carries_the_current_set(self):
         plugin = _make_plugin()
         mock = _attach_mock_client(plugin)

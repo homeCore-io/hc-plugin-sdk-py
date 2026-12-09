@@ -93,6 +93,10 @@ class PluginNotice:
         return out
 
 
+# The notices the SDK raises and clears itself (connection.py, subscriptions.py).
+_SDK_CODES = frozenset({"connection_replaced", "login_refused", "subscription_refused"})
+
+
 class PluginNotices:
     """The set of notices a plugin is currently reporting.
 
@@ -145,9 +149,15 @@ class PluginNotices:
         The right call when a sync cycle re-derives every condition together —
         it cannot leave a stale notice behind the way individual raise/clear
         pairs can.
+
+        The notices the SDK raises about the connection itself (a refused
+        login or subscription, the connection taken over) are kept unless
+        *notices* has its own of that code: the plugin doesn't derive them,
+        and the SDK raises some only when the broker next answers.
         """
         with self._lock:
-            replacement = {n.code: n for n in notices}
+            replacement = self._sdk_own()
+            replacement.update({n.code: n for n in notices})
             # Re-deriving the same conditions is the intended usage, so an
             # unchanged set must not cost a publish.
             changed = replacement != self._notices
@@ -155,10 +165,17 @@ class PluginNotices:
         self._notify(changed)
 
     def clear_all(self) -> None:
+        """Drop every notice the plugin raised (the SDK's own about the
+        connection stay; see :meth:`set`)."""
         with self._lock:
-            changed = bool(self._notices)
-            self._notices.clear()
+            kept = self._sdk_own()
+            changed = kept != self._notices
+            self._notices = kept
         self._notify(changed)
+
+    def _sdk_own(self) -> dict[str, PluginNotice]:
+        """The SDK's own connection notices now raised. Call with the lock."""
+        return {c: n for c, n in self._notices.items() if c in _SDK_CODES}
 
     def snapshot(self) -> list[PluginNotice]:
         """What the next heartbeat will carry."""
