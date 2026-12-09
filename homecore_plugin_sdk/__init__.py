@@ -243,6 +243,13 @@ class PluginBase(ABC):
         # What the broker answered to each subscription, and the
         # subscription_refused notice.
         self._subscriptions = SubscriptionAnswers(self.notices)
+        # Devices whose state this plugin follows (`subscribe_state`), asked
+        # for again on every connect, and those already asked for on this
+        # connection so a plugin calling `subscribe_state` from `on_connect`
+        # doesn't ask twice.
+        self._state_devices: set[str] = set()
+        self._state_asked: set[str] = set()
+        self._state_lock = threading.Lock()
         self._dropped_commands = 0
         self._dropped_lock = threading.Lock()
         # Free-form, plugin-specific facts for whoever is troubleshooting,
@@ -790,11 +797,23 @@ class PluginBase(ABC):
         The broker ACL has to allow it: such a plugin needs
         ``allow_sub = ["homecore/devices/+/state"]``, which is broader than a
         typical plugin's.
+
+        Kept until :meth:`unsubscribe_state`: the SDK asks for it again on
+        every connect, so it can be called once, at any time, even before
+        :meth:`run`.
         """
+        with self._state_lock:
+            self._state_devices.add(device_id)
+            if device_id in self._state_asked:
+                return  # already asked for on this connection
+            self._state_asked.add(device_id)
         self._subscribe(f"homecore/devices/{device_id}/state")
 
     def unsubscribe_state(self, device_id: str) -> None:
         topic = f"homecore/devices/{device_id}/state"
+        with self._state_lock:
+            self._state_devices.discard(device_id)
+            self._state_asked.discard(device_id)
         if self._client is not None:
             self._client.unsubscribe(topic)
         self._subscriptions.forget(topic)
@@ -1204,6 +1223,14 @@ class PluginBase(ABC):
                 # idempotent, but this covers a plugin that registers lazily.
                 for device_id in sorted(self._devices.snapshot()):
                     self._subscribe(f"homecore/devices/{device_id}/cmd")
+                # And the devices it follows: a `subscribe_state` made
+                # anywhere but `on_connect` used to be lost at the first
+                # reconnect.
+                with self._state_lock:
+                    following = sorted(self._state_devices)
+                    self._state_asked = set(following)
+                for device_id in following:
+                    self._subscribe(f"homecore/devices/{device_id}/state")
                 self._republish_alerts()
                 if self._management_enabled:
                     self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")

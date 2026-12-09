@@ -235,6 +235,53 @@ def test_management_and_state_subscriptions_are_checked_too():
     plugin.stop()
 
 
+# ── state subscriptions across connects ───────────────────────────────
+
+
+def _state_subscribes(client: MagicMock, device_id: str) -> int:
+    topic = f"homecore/devices/{device_id}/state"
+    return sum(1 for c in client.subscribe.call_args_list if c[0][0] == topic)
+
+
+def test_a_state_subscription_survives_a_reconnect():
+    """Made outside on_connect, it used to be lost at the first reconnect:
+    the broker forgets subscriptions and nothing asked for it again."""
+    plugin = Plugin()
+    plugin.subscribe_state("sensor.early")  # before run(): no client yet
+    client = _running(plugin)
+    client.on_connect(client, None, None, 0, None)
+    assert _state_subscribes(client, "sensor.early") == 1
+    plugin.subscribe_state("sensor.late")  # while connected
+    assert _state_subscribes(client, "sensor.late") == 1
+
+    client.on_connect(client, None, None, 0, None)  # a reconnect
+    assert _state_subscribes(client, "sensor.early") == 2
+    assert _state_subscribes(client, "sensor.late") == 2
+
+    plugin.unsubscribe_state("sensor.late")
+    client.on_connect(client, None, None, 0, None)
+    assert _state_subscribes(client, "sensor.early") == 3
+    assert _state_subscribes(client, "sensor.late") == 2
+    plugin.stop()
+
+
+def test_subscribing_from_on_connect_asks_once_per_connect():
+    """The README's pattern: the SDK's own resubscription and the plugin's
+    call in on_connect must not both go out."""
+
+    class Follower(Plugin):
+        def on_connect(self):
+            self.subscribe_state("sensor.hallway")
+
+    plugin = Follower()
+    client = _running(plugin)
+    client.on_connect(client, None, None, 0, None)
+    assert _state_subscribes(client, "sensor.hallway") == 1
+    client.on_connect(client, None, None, 0, None)
+    assert _state_subscribes(client, "sensor.hallway") == 2
+    plugin.stop()
+
+
 # ── TCP_NODELAY ───────────────────────────────────────────────────────
 
 
