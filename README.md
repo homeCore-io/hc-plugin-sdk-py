@@ -46,9 +46,10 @@ class MyLight(PluginBase):
 
     def on_connect(self):
         # Register here, not in __init__ — this runs again after a reconnect.
-        self.register_device_full("light.01", "Desk Lamp", device_type="light")
-        self.publish_availability("light.01", True)
-        self.publish_state("light.01", {"on": False, "brightness_pct": 0})
+        lamp = self.device_id("desk_lamp")  # "mylight.desk_lamp" for plugin.mylight
+        self.register_device_full(lamp, "Desk Lamp", device_type="light")
+        self.publish_availability(lamp, True)
+        self.publish_state(lamp, {"on": False, "brightness_pct": 0})
 
     def on_command(self, device_id, payload):
         # Do whatever the real device needs, then publish what actually

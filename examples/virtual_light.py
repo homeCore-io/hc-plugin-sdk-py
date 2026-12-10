@@ -25,7 +25,7 @@ For local experimentation without core, write the file core would have::
     [homecore]
     broker_host = "127.0.0.1"
     broker_port = 1883
-    plugin_id   = "plugin.virtual_py"
+    plugin_id   = "plugin.virtual-py"
 """
 
 import logging
@@ -40,7 +40,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("virtual_light")
 
-DEVICE_ID = "light.virtual_py_01"
+# The light's local id. device_id() adds the plugin's instance, so with
+# plugin.virtual-py its device id is ``virtual-py.virtual_01``.
+LOCAL_ID = "virtual_01"
 CAPABILITIES = {
     "on":             {"type": "boolean"},
     "brightness_pct": {"type": "number", "minimum": 0, "maximum": 100},
@@ -50,7 +52,7 @@ CAPABILITIES = {
 class VirtualLightPlugin(PluginBase):
     """Simulated dimmable light bulb plugin."""
 
-    PLUGIN_ID = "plugin.virtual_py"
+    PLUGIN_ID = "plugin.virtual-py"
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -58,6 +60,12 @@ class VirtualLightPlugin(PluginBase):
         # The last level, kept while off so {"on": true} restores it.
         self._level_pct = 50.0
         self._lock = threading.Lock()
+
+    @property
+    def light_id(self) -> str:
+        """The light's device id. A property rather than set in __init__,
+        because from_config() sets the plugin id after constructing."""
+        return self.device_id(LOCAL_ID)
 
     def _state(self) -> dict:
         """What homeCore sees. A light that is on never reports 0 %, and
@@ -96,12 +104,12 @@ class VirtualLightPlugin(PluginBase):
         # UI edit the same file core seeded.
         self.enable_management(version="1.0.0")
 
-        self.register_device(DEVICE_ID, "Virtual Light (Python)", CAPABILITIES, area="living_room")
-        self.publish_availability(DEVICE_ID, True)
+        self.register_device(self.light_id, "Virtual Light (Python)", CAPABILITIES, area="living_room")
+        self.publish_availability(self.light_id, True)
 
         with self._lock:
             state = self._state()
-        self.publish_state(DEVICE_ID, state)
+        self.publish_state(self.light_id, state)
         self.publish_plugin_status("active")
 
         logger.info("Device registered and initial state published: %s", state)
@@ -139,7 +147,7 @@ class VirtualLightPlugin(PluginBase):
                 self._level_pct = self._level_pct % 100 + 10
                 state = self._state()
             logger.info("Periodic tick — publishing state: %s", state)
-            self.publish_state(DEVICE_ID, state)
+            self.publish_state(self.light_id, state)
 
 
 def main() -> None:
@@ -149,7 +157,7 @@ def main() -> None:
     plugin = VirtualLightPlugin.from_config()
 
     logger.info("Virtual light plugin starting")
-    logger.info("  Device ID : %s", DEVICE_ID)
+    logger.info("  Device ID : %s", plugin.light_id)
     logger.info("  Broker    : %s:%s", plugin.broker_host, plugin.broker_port)
     logger.info("Press Ctrl-C to stop")
 
@@ -157,7 +165,7 @@ def main() -> None:
         plugin.run()
     except KeyboardInterrupt:
         logger.info("Shutting down")
-        plugin.publish_availability(DEVICE_ID, False)
+        plugin.publish_availability(plugin.light_id, False)
         plugin.publish_plugin_status("offline")
 
 

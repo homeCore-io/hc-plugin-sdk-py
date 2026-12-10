@@ -10,14 +10,14 @@ PyPI yet), then pass the config file homeCore wrote for the plugin, the same
 way homeCore starts it::
 
     pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.11
-    python discovery_plugin.py /path/to/plugin.discovery_demo.toml
+    python discovery_plugin.py /path/to/plugin.discovery-demo.toml
 
 For a try without homeCore, write that file's ``[homecore]`` table yourself::
 
     [homecore]
     broker_host = "127.0.0.1"
     broker_port = 1883
-    plugin_id   = "plugin.discovery_demo"
+    plugin_id   = "plugin.discovery-demo"
 
 Then, in the web UI, open Plugins → Discovery Demo and you will see:
 
@@ -38,6 +38,7 @@ from homecore_plugin_sdk import (
     PluginBase,
     PluginNotice,
     RequiresRole,
+    local_id,
 )
 
 logging.basicConfig(
@@ -52,11 +53,17 @@ HUBS_THAT_ANSWER = {"192.168.1.12": "HUB-A1B2"}
 
 
 class DiscoveryPlugin(PluginBase):
-    PLUGIN_ID = "plugin.discovery_demo"
+    PLUGIN_ID = "plugin.discovery-demo"
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.hub_host: str | None = None
+
+    def _hub_device_id(self, serial: str) -> str:
+        """A hub's device id: the SDK adds this plugin's instance to a local
+        id built from the hub's serial (``HUB-A1B2`` →
+        ``discovery-demo.hub_hub-a1b2``)."""
+        return self.device_id(local_id("hub", serial))
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -120,7 +127,7 @@ class DiscoveryPlugin(PluginBase):
             # whether the action succeeded, so the result can't use that key.
             if self.hub_host is None:
                 return {"outcome": "nothing to forget"}
-            self.unregister_device(f"hub_{HUBS_THAT_ANSWER[self.hub_host]}")
+            self.unregister_device(self._hub_device_id(HUBS_THAT_ANSWER[self.hub_host]))
             self.hub_host = None
             self._refresh_notices()
             return {"outcome": "forgotten"}
@@ -149,7 +156,7 @@ class DiscoveryPlugin(PluginBase):
 
             found += 1
             self.hub_host = host
-            device_id = f"hub_{serial}"
+            device_id = self._hub_device_id(serial)
             self.register_device_full(device_id, f"Hub {serial}", device_type="switch")
             self.publish_availability(device_id, True)
             self.publish_state(device_id, {"on": False})
