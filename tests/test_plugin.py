@@ -20,6 +20,7 @@ from homecore_plugin_sdk import (
     PluginNotice,
     StreamContext,
     StreamTerminated,
+    device_topic,
 )
 
 
@@ -63,7 +64,7 @@ class TestPublishMethods(unittest.TestCase):
         mc = _attach_mock_client(plugin)
         plugin.publish_state("light.01", {"on": True, "brightness_pct": 80})
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/state",
+            "homecore/devices/light/01/state",
             json.dumps({"on": True, "brightness_pct": 80}),
             qos=1,
             retain=True,
@@ -78,7 +79,7 @@ class TestPublishMethods(unittest.TestCase):
             change={"kind": "external", "source": "wall_switch"},
         )
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/state",
+            "homecore/devices/light/01/state",
             json.dumps(
                 {
                     "on": True,
@@ -94,7 +95,7 @@ class TestPublishMethods(unittest.TestCase):
         mc = _attach_mock_client(plugin)
         plugin.publish_state_partial("light.01", {"brightness_pct": 50})
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/state/partial",
+            "homecore/devices/light/01/state/partial",
             json.dumps({"brightness_pct": 50}),
             qos=1,
             retain=False,
@@ -119,7 +120,7 @@ class TestPublishMethods(unittest.TestCase):
             },
         )
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/state",
+            "homecore/devices/light/01/state",
             json.dumps(
                 {
                     "on": True,
@@ -194,19 +195,19 @@ class TestPublishMethods(unittest.TestCase):
 
         expected = [
             call(
-                "homecore/devices/sensor.01/state",
+                "homecore/devices/sensor/01/state",
                 "",
                 qos=1,
                 retain=True,
             ),
             call(
-                "homecore/devices/sensor.01/availability",
+                "homecore/devices/sensor/01/availability",
                 "",
                 qos=1,
                 retain=True,
             ),
             call(
-                "homecore/devices/sensor.01/schema",
+                "homecore/devices/sensor/01/schema",
                 "",
                 qos=1,
                 retain=True,
@@ -225,7 +226,7 @@ class TestPublishMethods(unittest.TestCase):
         mc = _attach_mock_client(plugin)
         plugin.publish_availability("light.01", True)
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/availability",
+            "homecore/devices/light/01/availability",
             "online",
             qos=1,
             retain=True,
@@ -236,7 +237,7 @@ class TestPublishMethods(unittest.TestCase):
         mc = _attach_mock_client(plugin)
         plugin.publish_availability("light.01", False)
         mc.publish.assert_called_once_with(
-            "homecore/devices/light.01/availability",
+            "homecore/devices/light/01/availability",
             "offline",
             qos=1,
             retain=True,
@@ -265,14 +266,14 @@ class TestCommandRouting(unittest.TestCase):
     def test_on_command_routing(self):
         plugin = _make_plugin()
         plugin.subscribe_commands("light.01")
-        msg = _make_msg("homecore/devices/light.01/cmd", json.dumps({"on": True}).encode())
+        msg = _make_msg("homecore/devices/light/01/cmd", json.dumps({"on": True}).encode())
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [("light.01", {"on": True})])
 
     def test_invalid_json_payload(self):
         plugin = _make_plugin()
         plugin.subscribe_commands("light.01")
-        msg = _make_msg("homecore/devices/light.01/cmd", b"not-json")
+        msg = _make_msg("homecore/devices/light/01/cmd", b"not-json")
         plugin._on_message_handler(msg)
         self.assertEqual(len(plugin.commands), 1)
         device_id, payload = plugin.commands[0]
@@ -287,7 +288,7 @@ class TestCommandRouting(unittest.TestCase):
         """
         plugin = _make_plugin()
         plugin.register_device_typed("light.mine", "Mine", "light")
-        msg = _make_msg("homecore/devices/light.theirs/cmd", b'{"on": true}')
+        msg = _make_msg("homecore/devices/light/theirs/cmd", b'{"on": true}')
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [])
 
@@ -295,20 +296,20 @@ class TestCommandRouting(unittest.TestCase):
         plugin = _make_plugin()
         mock = _attach_mock_client(plugin)
         plugin.register_device_typed("light.01", "One", "light")
-        mock.subscribe.assert_called_once_with("homecore/devices/light.01/cmd", qos=1)
+        mock.subscribe.assert_called_once_with("homecore/devices/light/01/cmd", qos=1)
 
     def test_unregister_stops_delivery(self):
         plugin = _make_plugin()
         _attach_mock_client(plugin)
         plugin.register_device_typed("light.01", "One", "light")
         plugin.unregister_device("light.01")
-        msg = _make_msg("homecore/devices/light.01/cmd", b'{"on": true}')
+        msg = _make_msg("homecore/devices/light/01/cmd", b'{"on": true}')
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [])
 
     def test_non_cmd_topic_ignored(self):
         plugin = _make_plugin()
-        msg = _make_msg("homecore/devices/light.01/state", json.dumps({"on": True}).encode())
+        msg = _make_msg("homecore/devices/light/01/state", json.dumps({"on": True}).encode())
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [])
 
@@ -1456,8 +1457,8 @@ def test_stop_marks_every_device_offline_then_disconnects():
 
     published = [(c.args[0], c.args[1]) for c in client.publish.call_args_list]
     assert published == [
-        ("homecore/devices/light.a/availability", "offline"),
-        ("homecore/devices/light.b/availability", "offline"),
+        ("homecore/devices/light/a/availability", "offline"),
+        ("homecore/devices/light/b/availability", "offline"),
         (f"homecore/plugins/{plugin.PLUGIN_ID}/status", "offline"),
     ]
     assert stopped == [True], "the plugin's own hook runs first"
@@ -1480,7 +1481,7 @@ def test_a_failing_on_stop_still_marks_devices_offline():
     plugin.on_stop = boom
     plugin.stop()
     topics = [c.args[0] for c in client.publish.call_args_list]
-    assert "homecore/devices/light.a/availability" in topics
+    assert "homecore/devices/light/a/availability" in topics
     client.disconnect.assert_called_once()
 
 
@@ -1921,7 +1922,7 @@ class TestManagementHandlerRaises(unittest.TestCase):
 
 
 def _state_msg(device_id: str, state: dict, retain: bool) -> MagicMock:
-    msg = _make_msg(f"homecore/devices/{device_id}/state", json.dumps(state).encode())
+    msg = _make_msg(device_topic(device_id, "state"), json.dumps(state).encode())
     msg.retain = retain
     return msg
 

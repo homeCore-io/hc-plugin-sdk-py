@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.reasoncodes import ReasonCode
 
-from homecore_plugin_sdk import PluginBase, _set_nodelay
+from homecore_plugin_sdk import PluginBase, _set_nodelay, device_topic
 from homecore_plugin_sdk.notices import PluginNotices
 from homecore_plugin_sdk.subscriptions import (
     SUBSCRIPTION_REFUSED_CODE,
@@ -148,15 +148,15 @@ def test_a_refused_command_topic_raises_the_notice_and_acceptance_clears_it():
     plugin.subscribe_commands("light.02")
     mids = _mids(client)
 
-    client.on_subscribe(client, None, mids["homecore/devices/light.02/cmd"], [REFUSED], None)
-    client.on_subscribe(client, None, mids["homecore/devices/light.01/cmd"], [GRANTED], None)
-    assert "homecore/devices/light.02/cmd" in _notice(plugin).message
+    client.on_subscribe(client, None, mids["homecore/devices/light/02/cmd"], [REFUSED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/light/01/cmd"], [GRANTED], None)
+    assert "homecore/devices/light/02/cmd" in _notice(plugin).message
     assert "light.01" not in _notice(plugin).message
 
     # The broker's permissions are fixed; the next connect asks again.
     client.on_connect(client, None, None, 0, None)
     mids = _mids(client)
-    client.on_subscribe(client, None, mids["homecore/devices/light.02/cmd"], [GRANTED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/light/02/cmd"], [GRANTED], None)
     assert _notice(plugin) is None
 
 
@@ -224,10 +224,10 @@ def test_management_and_state_subscriptions_are_checked_too():
     client.on_subscribe(
         client, None, mids["homecore/plugins/plugin.sub_test/manage/cmd"], [REFUSED], None
     )
-    client.on_subscribe(client, None, mids["homecore/devices/sensor.x/state"], [REFUSED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/sensor/x/state"], [REFUSED], None)
     assert plugin._subscriptions.refused == {
         "homecore/plugins/plugin.sub_test/manage/cmd",
-        "homecore/devices/sensor.x/state",
+        "homecore/devices/sensor/x/state",
     }
     # A topic the plugin no longer wants no longer counts against it.
     plugin.unsubscribe_state("sensor.x")
@@ -239,7 +239,7 @@ def test_management_and_state_subscriptions_are_checked_too():
 
 
 def _state_subscribes(client: MagicMock, device_id: str) -> int:
-    topic = f"homecore/devices/{device_id}/state"
+    topic = device_topic(device_id, "state")
     return sum(1 for c in client.subscribe.call_args_list if c[0][0] == topic)
 
 
