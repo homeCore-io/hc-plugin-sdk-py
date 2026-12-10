@@ -298,7 +298,7 @@ class PluginBase(ABC):
             [homecore]
             broker_host = "127.0.0.1"
             broker_port = 1883
-            plugin_id   = "plugin.my_light"
+            plugin_id   = "plugin.mylight"
             password    = "…"
 
         Anything else in the file is yours; read it with
