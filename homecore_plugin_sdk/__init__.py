@@ -8,12 +8,13 @@ device registration, and state publishing.  Subclass it to implement a plugin:
     from homecore_plugin_sdk import PluginBase
 
     class MyLightPlugin(PluginBase):
-        PLUGIN_ID = "plugin.my_light"
+        PLUGIN_ID = "plugin.mylight"
 
         def on_connect(self):
             caps = {"on": {"type": "boolean"}, "brightness_pct": {"type": "number", "minimum": 0, "maximum": 100}}
-            self.register_device("light.01", "My Light", caps)
-            self.publish_availability("light.01", True)
+            light = self.device_id("01")  # "mylight.01"
+            self.register_device(light, "My Light", caps)
+            self.publish_availability(light, True)
             self.publish_plugin_status("active")
 
         def on_command(self, device_id: str, payload: dict) -> None:
@@ -63,6 +64,13 @@ from .alerts import (
 from .capabilities import Action, Capabilities, Concurrency, ItemOp, RequiresRole
 from . import connection as connection
 from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError, instance_id
+from .device_id import (
+    DeviceTopic,
+    device_id_for,
+    device_topic,
+    local_id,
+    parse_device_topic,
+)
 from .notices import NoticeLevel, PluginNotice, PluginNotices
 from .persistence import DeviceTracker, ReconcileReport, scoped_snapshot_path
 from . import ui as ui
@@ -106,6 +114,12 @@ __all__ = [
     "DuplicatePluginError",
     "INSTANCE_ID",
     "instance_id",
+    # Device ids and their topics
+    "local_id",
+    "device_id_for",
+    "device_topic",
+    "parse_device_topic",
+    "DeviceTopic",
 ]
 
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
@@ -284,7 +298,7 @@ class PluginBase(ABC):
             [homecore]
             broker_host = "127.0.0.1"
             broker_port = 1883
-            plugin_id   = "plugin.my_light"
+            plugin_id   = "plugin.mylight"
             password    = "…"
 
         Anything else in the file is yours; read it with
@@ -346,6 +360,25 @@ class PluginBase(ABC):
         with open(self._bootstrap_config_path, "rb") as f:
             return tomllib.load(f)
 
+    def device_id(self, local: str) -> str:
+        """The device id for one of this plugin's devices: its instance and
+        the local id (``abc`` → ``hue.abc`` for ``plugin.hue``).
+
+        Build the local id with :func:`~homecore_plugin_sdk.local_id` from the
+        device's permanent upstream identity. A device with such an id has its
+        topics in this plugin's branch (``homecore/devices/hue/abc/…``); the
+        SDK builds every topic from the id, so nothing else changes.
+
+        :raises ValueError: for a local id outside ``a-z 0-9 _ -``, not
+            starting with a letter or digit, or longer than 64.
+        """
+        out = device_id_for(self.PLUGIN_ID, local)
+        if out is None:
+            raise ValueError(
+                f"not a valid local device id: {local!r} (a-z 0-9 _ -, at most 64)"
+            )
+        return out
+
     def publish_state(
         self,
         device_id: str,
@@ -359,7 +392,7 @@ class PluginBase(ABC):
         :param state: Dict of attribute names → values.
         :param change: Optional ``_hc.change`` provenance payload.
         """
-        topic = f"homecore/devices/{device_id}/state"
+        topic = device_topic(device_id, "state")
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(state, change)),
@@ -382,7 +415,7 @@ class PluginBase(ABC):
         :param patch: Dict of attributes to merge into the current state.
         :param change: Optional ``_hc.change`` provenance payload.
         """
-        topic = f"homecore/devices/{device_id}/state/partial"
+        topic = device_topic(device_id, "state/partial")
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(patch, change)),
@@ -437,10 +470,13 @@ class PluginBase(ABC):
         model: str | None = None,
         sw_version: str | None = None,
         parent_device_id: str | None = None,
+        previous_id: str | None = None,
     ) -> None:
         """Publish a device registration message.
 
-        :param device_id: Stable unique identifier for the device.
+        :param device_id: Stable unique identifier for the device —
+            ``self.device_id(local)`` for ``<instance>.<local>``. Its topics
+            follow it (see :func:`~homecore_plugin_sdk.device_topic`).
         :param name: Human-readable label.
         :param capabilities: JSON Schema object describing device attributes.
         :param area: Optional room/zone assignment.
@@ -452,6 +488,13 @@ class PluginBase(ABC):
             bridge, a node's controller, one outlet of a strip. Advisory:
             nothing routes through it, and it must be a device this plugin
             also registers. Home Assistant calls this ``via_device``.
+        :param previous_id: The id this device was registered under before
+            ids carried their instance (``hue_abc``, now ``hue.abc``). Core
+            renames the device, its rules, history and scenes to the new id
+            the first time it sees it, and the SDK stops counting the old id
+            as one of this plugin's devices, so a reconcile never unregisters
+            it. TRANSITION(plugin-identity): goes when every plugin is on the
+            new ids.
 
         The last three are the same facts a Home Assistant integration puts in
         ``DeviceInfo``, so a port carries them straight across. homeCore acts on
@@ -472,6 +515,9 @@ class PluginBase(ABC):
                 ("model", model),
                 ("sw_version", sw_version),
                 ("parent_device_id", parent_device_id),
+                # TRANSITION(plugin-identity): the per-device rename; goes
+                # when every plugin is on the new ids.
+                ("previous_id", previous_id),
             )
             if value
         }
@@ -486,7 +532,7 @@ class PluginBase(ABC):
             }
         )
         self._publish(topic, payload, qos=1)
-        self._track_device(device_id)
+        self._track_device(device_id, previous_id=previous_id)
 
     def register_device_typed(
         self,
@@ -494,6 +540,8 @@ class PluginBase(ABC):
         name: str,
         device_type: str,
         area: str | None = None,
+        *,
+        previous_id: str | None = None,
     ) -> None:
         """Register a device by type name.
 
@@ -505,23 +553,28 @@ class PluginBase(ABC):
         ``"contact_sensor"``, ``"temperature_sensor"``, ``"power_monitor"``,
         ``"cover"``, ``"lock"``, ``"climate"``, ``"virtual_switch"``, …
 
-        :param device_id: Stable unique identifier for the device.
+        :param device_id: Stable unique identifier for the device —
+            ``self.device_id(local)`` for ``<instance>.<local>``. Its topics
+            follow it (see :func:`~homecore_plugin_sdk.device_topic`).
         :param name: Human-readable label.
         :param device_type: Type name from the device-type catalog.
         :param area: Optional room/zone assignment.
+        :param previous_id: As for :meth:`register_device`.
         """
         topic = f"homecore/plugins/{self.PLUGIN_ID}/register"
-        payload = json.dumps(
-            {
-                "device_id": device_id,
-                "plugin_id": self.PLUGIN_ID,
-                "name": name,
-                "area": area,
-                "device_type": device_type,
-            }
-        )
-        self._publish(topic, payload, qos=1)
-        self._track_device(device_id)
+        msg: dict[str, Any] = {
+            "device_id": device_id,
+            "plugin_id": self.PLUGIN_ID,
+            "name": name,
+            "area": area,
+            "device_type": device_type,
+        }
+        # TRANSITION(plugin-identity): the per-device rename; goes when every
+        # plugin is on the new ids.
+        if previous_id:
+            msg["previous_id"] = previous_id
+        self._publish(topic, json.dumps(msg), qos=1)
+        self._track_device(device_id, previous_id=previous_id)
 
     def unregister_device(self, device_id: str) -> None:
         """Retire a device from homeCore.
@@ -529,11 +582,8 @@ class PluginBase(ABC):
         Clears retained state/availability/schema topics and then publishes a
         plugin-scoped unregister message so homeCore deletes the stored device.
         """
-        self._publish(f"homecore/devices/{device_id}/state", "", qos=1, retain=True)
-        self._publish(
-            f"homecore/devices/{device_id}/availability", "", qos=1, retain=True
-        )
-        self._publish(f"homecore/devices/{device_id}/schema", "", qos=1, retain=True)
+        for kind in ("state", "availability", "schema"):
+            self._publish(device_topic(device_id, kind), "", qos=1, retain=True)
         topic = f"homecore/plugins/{self.PLUGIN_ID}/unregister"
         payload = json.dumps({"device_id": device_id})
         self._publish(topic, payload, qos=1)
@@ -546,7 +596,7 @@ class PluginBase(ABC):
         :param device_id: The target device.
         :param available: ``True`` for ``"online"``, ``False`` for ``"offline"``.
         """
-        topic = f"homecore/devices/{device_id}/availability"
+        topic = device_topic(device_id, "availability")
         self._publish(topic, "online" if available else "offline", qos=1, retain=True)
 
     def set_alerts(self, device_id: str, alerts: list[PluginAlert]) -> None:
@@ -558,7 +608,7 @@ class PluginBase(ABC):
         and said again on every reconnect, so set it when something changes,
         not on a timer.
         """
-        self._publish_alerts(f"homecore/devices/{device_id}/alerts", alerts)
+        self._publish_alerts(device_topic(device_id, "alerts"), alerts)
 
     def set_plugin_alerts(self, alerts: list[PluginAlert]) -> None:
         """The same as :meth:`set_alerts` for the plugin's alerts about itself
@@ -600,7 +650,7 @@ class PluginBase(ABC):
         """Say how a command to *device_id* went, once you have acted on it.
 
         Publishes ``{"ok", "code"?, "message"?}`` to
-        ``homecore/devices/{device_id}/cmd/result`` (QoS 1, not retained).
+        the device's ``cmd/result`` topic (QoS 1, not retained).
         homeCore matches it to the latest unconfirmed command to that device:
         ``ok=False`` marks the command failed, with *message* shown to the
         operator; ``ok=True`` confirms it even when the device's state did not
@@ -615,7 +665,7 @@ class PluginBase(ABC):
         if message is not None:
             result["message"] = message
         self._publish(
-            f"homecore/devices/{device_id}/cmd/result",
+            device_topic(device_id, "cmd/result"),
             json.dumps(result),
             qos=1,
             retain=False,
@@ -684,17 +734,22 @@ class PluginBase(ABC):
         device_type: str | None = None,
         area: str | None = None,
         capabilities: dict | None = None,
+        *,
+        previous_id: str | None = None,
     ) -> None:
         """Register a device with all optional fields.
 
         Combines the functionality of :meth:`register_device` and
         :meth:`register_device_typed` into one call with every field optional.
 
-        :param device_id: Stable unique identifier for the device.
+        :param device_id: Stable unique identifier for the device —
+            ``self.device_id(local)`` for ``<instance>.<local>``. Its topics
+            follow it (see :func:`~homecore_plugin_sdk.device_topic`).
         :param name: Human-readable label.
         :param device_type: Optional type name from the device-type catalog.
         :param area: Optional room/zone assignment.
         :param capabilities: Optional JSON Schema object describing device attributes.
+        :param previous_id: As for :meth:`register_device`.
         """
         topic = f"homecore/plugins/{self.PLUGIN_ID}/register"
         msg: dict[str, Any] = {
@@ -708,8 +763,12 @@ class PluginBase(ABC):
             msg["area"] = area
         if capabilities is not None:
             msg["capabilities"] = capabilities
+        # TRANSITION(plugin-identity): the per-device rename; goes when every
+        # plugin is on the new ids.
+        if previous_id:
+            msg["previous_id"] = previous_id
         self._publish(topic, json.dumps(msg), qos=1)
-        self._track_device(device_id)
+        self._track_device(device_id, previous_id=previous_id)
 
     def register_device_schema(self, device_id: str, schema: dict) -> None:
         """Publish a device capability schema (retained, QoS 1).
@@ -717,7 +776,7 @@ class PluginBase(ABC):
         :param device_id: The target device.
         :param schema: Dict describing the device's capability schema.
         """
-        topic = f"homecore/devices/{device_id}/schema"
+        topic = device_topic(device_id, "schema")
         self._publish(topic, json.dumps(schema), qos=1, retain=True)
 
     def subscribe_commands(self, device_id: str) -> None:
@@ -731,7 +790,7 @@ class PluginBase(ABC):
 
     def unsubscribe_commands(self, device_id: str) -> None:
         """Stop receiving commands for one device."""
-        topic = f"homecore/devices/{device_id}/cmd"
+        topic = device_topic(device_id, "cmd")
         if self._client is not None:
             self._client.unsubscribe(topic)
         self._subscriptions.forget(topic)
@@ -795,8 +854,9 @@ class PluginBase(ABC):
         to other plugins. Updates arrive on :meth:`on_state`.
 
         The broker ACL has to allow it: such a plugin needs
-        ``allow_sub = ["homecore/devices/+/state"]``, which is broader than a
-        typical plugin's.
+        ``allow_sub = ["homecore/devices/+/state"]`` (and
+        ``"homecore/devices/+/+/state"`` for a device whose id has an
+        instance), which is broader than a typical plugin's.
 
         Kept until :meth:`unsubscribe_state`: the SDK asks for it again on
         every connect, so it can be called once, at any time, even before
@@ -807,10 +867,10 @@ class PluginBase(ABC):
             if device_id in self._state_asked:
                 return  # already asked for on this connection
             self._state_asked.add(device_id)
-        self._subscribe(f"homecore/devices/{device_id}/state")
+        self._subscribe(device_topic(device_id, "state"))
 
     def unsubscribe_state(self, device_id: str) -> None:
-        topic = f"homecore/devices/{device_id}/state"
+        topic = device_topic(device_id, "state")
         with self._state_lock:
             self._state_devices.discard(device_id)
             self._state_asked.discard(device_id)
@@ -1222,7 +1282,7 @@ class PluginBase(ABC):
                 # on_connect may register the same devices again — which is
                 # idempotent, but this covers a plugin that registers lazily.
                 for device_id in sorted(self._devices.snapshot()):
-                    self._subscribe(f"homecore/devices/{device_id}/cmd")
+                    self._subscribe(device_topic(device_id, "cmd"))
                 # And the devices it follows: a `subscribe_state` made
                 # anywhere but `on_connect` used to be lost at the first
                 # reconnect.
@@ -1230,7 +1290,7 @@ class PluginBase(ABC):
                     following = sorted(self._state_devices)
                     self._state_asked = set(following)
                 for device_id in following:
-                    self._subscribe(f"homecore/devices/{device_id}/state")
+                    self._subscribe(device_topic(device_id, "state"))
                 self._republish_alerts()
                 if self._management_enabled:
                     self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
@@ -1305,58 +1365,59 @@ class PluginBase(ABC):
 
     def _on_message_handler(self, msg: Any) -> None:
         """Route an incoming MQTT message.  Extracted for unit-testability."""
-        parts = msg.topic.split("/")
-
-        # Device commands: homecore/devices/{device_id}/cmd
-        if (
-            len(parts) == 4
-            and parts[0] == "homecore"
-            and parts[1] == "devices"
-            and parts[3] == "cmd"
-        ):
-            device_id = parts[2]
-            # Belt and braces alongside the per-device subscription: a broker
-            # that hands us a topic we did not ask for must not turn into this
-            # plugin acting on another plugin's device.
-            if device_id not in self._devices:
-                logger.debug("ignoring command for unowned device %s", device_id)
-                return
-            try:
-                payload = json.loads(msg.payload)
-            except (json.JSONDecodeError, ValueError):
-                payload = {"raw": msg.payload.decode(errors="replace")}
-            try:
-                self.on_command(device_id, payload)
-            except Exception:  # noqa: BLE001 - one bad command must not end the loop
-                total = self.dropped_command()
-                logger.exception(
-                    "on_command failed for %s; command dropped (%d dropped so far)",
-                    device_id,
-                    total,
-                )
-            return
-
-        # State of a device owned by someone else, for cross-device consumers:
-        # homecore/devices/{device_id}/state
-        if (
-            len(parts) == 4
-            and parts[0] == "homecore"
-            and parts[1] == "devices"
-            and parts[3] == "state"
-        ):
-            try:
-                state = json.loads(msg.payload)
-            except (json.JSONDecodeError, ValueError):
-                return
-            if isinstance(state, dict):
+        # A device's topics, flat (`homecore/devices/{id}/…`) or in its
+        # instance's branch (`homecore/devices/{instance}/{local}/…`).
+        dt = parse_device_topic(msg.topic)
+        if dt is not None:
+            device_id = dt.device_id
+            if dt.kind == "cmd":
+                # The flat copy core also sends to a device with an instance
+                # is never a second command: act on the branch one only.
+                # TRANSITION(plugin-identity): goes when core stops doubling
+                # commands.
+                if dt.is_transition_copy():
+                    logger.debug("ignoring transition copy of a command: %s", msg.topic)
+                    return
+                # Belt and braces alongside the per-device subscription: a
+                # broker that hands us a topic we did not ask for must not
+                # turn into this plugin acting on another plugin's device.
+                if device_id not in self._devices:
+                    logger.debug("ignoring command for unowned device %s", device_id)
+                    return
                 try:
-                    if self._on_state_takes_retain():
-                        self.on_state(parts[2], state, retain=bool(msg.retain))
-                    else:
-                        self.on_state(parts[2], state)
-                except Exception:  # noqa: BLE001 - one bad state must not end the loop
-                    logger.exception("on_state failed for %s", parts[2])
+                    payload = json.loads(msg.payload)
+                except (json.JSONDecodeError, ValueError):
+                    payload = {"raw": msg.payload.decode(errors="replace")}
+                try:
+                    self.on_command(device_id, payload)
+                except Exception:  # noqa: BLE001 - one bad command must not end the loop
+                    total = self.dropped_command()
+                    logger.exception(
+                        "on_command failed for %s; command dropped (%d dropped so far)",
+                        device_id,
+                        total,
+                    )
+                return
+
+            # State of a device owned by someone else, for cross-device
+            # consumers (subscribe_state).
+            if dt.kind == "state":
+                try:
+                    state = json.loads(msg.payload)
+                except (json.JSONDecodeError, ValueError):
+                    return
+                if isinstance(state, dict):
+                    try:
+                        if self._on_state_takes_retain():
+                            self.on_state(device_id, state, retain=bool(msg.retain))
+                        else:
+                            self.on_state(device_id, state)
+                    except Exception:  # noqa: BLE001 - one bad state must not end the loop
+                        logger.exception("on_state failed for %s", device_id)
+                return
             return
+
+        parts = msg.topic.split("/")
 
         # Management commands: homecore/plugins/{plugin_id}/manage/cmd
         if (
@@ -1728,7 +1789,7 @@ class PluginBase(ABC):
             qos=1,
         )
 
-    def _track_device(self, device_id: str) -> None:
+    def _track_device(self, device_id: str, *, previous_id: str | None = None) -> None:
         """Record a device as ours and subscribe to its command topic.
 
         Registration and subscription are one step here on purpose. In the Rust
@@ -1738,8 +1799,13 @@ class PluginBase(ABC):
         """
         new = device_id not in self._devices
         self._devices.add(device_id)
+        # TRANSITION(plugin-identity): the old id is renamed by core, not a
+        # device this plugin still has (reconcile would unregister it); goes
+        # with previous_id.
+        if previous_id and previous_id != device_id:
+            self._devices.discard(previous_id)
         if new:
-            self._subscribe(f"homecore/devices/{device_id}/cmd")
+            self._subscribe(device_topic(device_id, "cmd"))
 
     def _subscribe(self, topic: str) -> None:
         """Subscribe (QoS 1), keeping the topic so a refusal by the broker

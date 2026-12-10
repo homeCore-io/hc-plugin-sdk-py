@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import homecore_plugin_sdk
-from homecore_plugin_sdk import INSTANCE_ID, DuplicatePluginError, PluginBase, connection, instance_id
+from homecore_plugin_sdk import INSTANCE_ID, DuplicatePluginError, PluginBase, connection, device_topic, instance_id
 from homecore_plugin_sdk.connection import ConnectionHealth
 from homecore_plugin_sdk.notices import PluginNotices
 
@@ -375,7 +375,7 @@ def test_refused_logins_back_off_like_the_rust_sdk():
 
 def _cmd(device_id):
     msg = MagicMock()
-    msg.topic = f"homecore/devices/{device_id}/cmd"
+    msg.topic = device_topic(device_id, "cmd")
     msg.payload = b'{"on": true}'
     return msg
 
@@ -400,7 +400,7 @@ def test_publish_command_result():
     plugin.publish_command_result("light.01", True)
     plugin.publish_command_result("light.01", False, code="unreachable", message="The bridge did not answer.")
     calls = client.publish.call_args_list
-    assert calls[0][0][0] == "homecore/devices/light.01/cmd/result"
+    assert calls[0][0][0] == "homecore/devices/light/01/cmd/result"
     assert json.loads(calls[0][0][1]) == {"ok": True}
     assert calls[0][1] == {"qos": 1, "retain": False}
     assert json.loads(calls[1][0][1]) == {
