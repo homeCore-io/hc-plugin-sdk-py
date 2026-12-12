@@ -50,20 +50,21 @@ def test_ids_are_safe_everywhere_as_they_are():
     assert not valid_local_id("١")
 
 
-def test_a_device_topic_reads_back_in_either_shape():
+def test_a_device_topic_reads_back():
     def t(s):
         return parse_device_topic(s)
 
-    assert t("homecore/devices/hue/x/state") == ("hue.x", "state", True)
-    assert t("homecore/devices/hue/x/state/partial") == ("hue.x", "state/partial", True)
-    assert t("homecore/devices/hue/x/cmd/result") == ("hue.x", "cmd/result", True)
-    assert t("homecore/devices/hue_x/cmd") == ("hue_x", "cmd", False)
-    assert t("homecore/devices/hue_x/state/partial") == ("hue_x", "state/partial", False)
-    assert t("homecore/devices/hue_x/cmd/result") == ("hue_x", "cmd/result", False)
+    assert t("homecore/devices/hue/x/state") == ("hue.x", "state")
+    assert t("homecore/devices/hue/x/state/partial") == ("hue.x", "state/partial")
+    assert t("homecore/devices/hue/x/cmd/result") == ("hue.x", "cmd/result")
     # A local id that is also a kind's name.
-    assert t("homecore/devices/hue/state/state") == ("hue.state", "state", True)
-    assert t("homecore/devices/hue/cmd/cmd/result") == ("hue.cmd", "cmd/result", True)
+    assert t("homecore/devices/hue/state/state") == ("hue.state", "state")
+    assert t("homecore/devices/hue/cmd/cmd/result") == ("hue.cmd", "cmd/result")
     for bad in [
+        # No instance: a device topic always has one.
+        "homecore/devices/hue_x/cmd",
+        "homecore/devices/hue_x/state/partial",
+        "homecore/devices/hue.x/cmd",
         "homecore/devices/state",
         "homecore/devices//state",
         "homecore/devices/+/state",
@@ -80,25 +81,21 @@ def test_a_device_topic_reads_back_in_either_shape():
 
 def test_a_parsed_topic_has_named_fields():
     dt = parse_device_topic("homecore/devices/hue/x/cmd")
-    assert (dt.device_id, dt.kind, dt.branch) == ("hue.x", "cmd", True)
+    assert (dt.device_id, dt.kind) == ("hue.x", "cmd")
 
 
-# TRANSITION(plugin-identity): goes with the transition-copy filter, when core
-# stops doubling commands.
-def test_the_flat_copy_of_a_dotted_id_is_the_transition_copy():
-    assert parse_device_topic("homecore/devices/hue.x/cmd").is_transition_copy()
-    assert not parse_device_topic("homecore/devices/hue/x/cmd").is_transition_copy()
-    # An id without an instance is flat and is the only copy there is.
-    assert not parse_device_topic("homecore/devices/hue_x/cmd").is_transition_copy()
-
-
-def test_a_device_topic_is_built_in_the_shape_its_id_has():
+def test_a_device_topic_is_built_in_its_instances_branch():
     assert device_topic("hue.x", "cmd") == "homecore/devices/hue/x/cmd"
-    assert device_topic("hue_x", "cmd") == "homecore/devices/hue_x/cmd"
-    for device_id in ["hue.x", "lutron.10", "hue_x"]:
+    for device_id in ["hue.x", "lutron.10", "hue-2.a_b"]:
         for kind in DEVICE_TOPICS:
             back = parse_device_topic(device_topic(device_id, kind))
             assert (back.device_id, back.kind) == (device_id, kind)
+
+
+def test_an_id_without_an_instance_has_no_topic():
+    for bad in ["hue_x", "", "Hue.x", "hue."]:
+        with pytest.raises(ValueError, match="not a device id"):
+            device_topic(bad, "cmd")
 
 
 def test_a_local_id_is_built_safe_from_parts():
@@ -175,27 +172,39 @@ def test_a_branch_command_reaches_the_handler_as_instance_dot_local():
     assert plugin.commands == [("hue.abc", {"on": True})]
 
 
-# TRANSITION(plugin-identity): goes with the transition-copy filter, when core
-# stops doubling commands.
-def test_the_transition_copy_of_a_command_is_not_acted_on():
+def test_a_command_on_a_flat_topic_is_not_acted_on_and_is_logged(caplog):
     plugin = Hue()
     plugin.subscribe_commands("hue.abc")
-    plugin._on_message_handler(_msg("homecore/devices/hue.abc/cmd"))
+    with caplog.at_level("WARNING"):
+        plugin._on_message_handler(_msg("homecore/devices/hue.abc/cmd"))
+        plugin._on_message_handler(_msg("homecore/devices/hue_abc/cmd"))
     assert plugin.commands == []
-    # And the branch one, which core sends alongside it, is acted on once.
-    plugin._on_message_handler(_msg("homecore/devices/hue/abc/cmd"))
-    assert plugin.commands == [("hue.abc", {"on": True})]
+    assert "homecore/devices/hue.abc/cmd" in caplog.text
+    assert "homecore/devices/hue_abc/cmd" in caplog.text
 
 
-# TRANSITION(plugin-identity): goes with the flat topics.
-def test_a_flat_id_still_works():
+@pytest.mark.parametrize(
+    "register",
+    [
+        lambda p, i: p.register_device(i, "Lamp", {}),
+        lambda p, i: p.register_device_typed(i, "Lamp", "light"),
+        lambda p, i: p.register_device_full(i, "Lamp"),
+        lambda p, i: p.subscribe_commands(i),
+        lambda p, i: p.subscribe_state(i),
+    ],
+)
+def test_an_id_without_an_instance_is_refused_at_registration(register):
     plugin = Hue()
     client = MagicMock()
     plugin._client = client
-    plugin.register_device_typed("hue_abc", "Lamp", "light")
-    client.subscribe.assert_called_once_with("homecore/devices/hue_abc/cmd", qos=1)
-    plugin._on_message_handler(_msg("homecore/devices/hue_abc/cmd"))
-    assert plugin.commands == [("hue_abc", {"on": True})]
+    for bad in ["hue_abc", "abc", "Hue.abc", "hue.A b"]:
+        with pytest.raises(ValueError, match="not a device id"):
+            register(plugin, bad)
+    # Nothing went out, and none of them is counted as this plugin's.
+    client.publish.assert_not_called()
+    client.subscribe.assert_not_called()
+    assert len(plugin._devices) == 0
+    assert plugin._state_devices == set()
 
 
 def test_another_devices_state_is_read_from_its_branch():
@@ -214,34 +223,7 @@ def test_another_devices_state_is_read_from_its_branch():
     assert seen == [("lutron.10", {"on": False})]
 
 
-# TRANSITION(plugin-identity): this test and the next go with previous_id,
-# once every plugin is on the new ids.
-@pytest.mark.parametrize(
-    "register",
-    [
-        lambda p: p.register_device("hue.abc", "Lamp", {}, previous_id="hue_abc"),
-        lambda p: p.register_device_typed("hue.abc", "Lamp", "light", previous_id="hue_abc"),
-        lambda p: p.register_device_full("hue.abc", "Lamp", previous_id="hue_abc"),
-    ],
-)
-def test_previous_id_is_sent_and_is_no_longer_one_of_the_plugins_devices(register):
-    plugin = Hue()
-    client = MagicMock()
-    plugin._client = client
-    plugin.register_device_typed("hue_abc", "Lamp", "light")
-    register(plugin)
-    payload = _registered(plugin, client)[-1]
-    assert payload["device_id"] == "hue.abc"
-    assert payload["previous_id"] == "hue_abc"
-    # A reconcile with only the new id live must not unregister the old one:
-    # core renames it.
-    report = plugin.reconcile_devices({"hue.abc"})
-    assert report.stale_unregistered == []
-    assert "hue_abc" not in plugin._devices
-    assert "hue.abc" in plugin._devices
-
-
-def test_no_previous_id_means_none_in_the_payload():
+def test_a_registration_carries_no_previous_id():
     plugin = Hue()
     client = MagicMock()
     plugin._client = client
@@ -250,3 +232,15 @@ def test_no_previous_id_means_none_in_the_payload():
     plugin.register_device_full("hue.ghi", "Lamp")
     for payload in _registered(plugin, client):
         assert "previous_id" not in payload
+
+
+def test_a_snapshot_entry_that_is_not_a_device_id_is_dropped_with_a_warning(tmp_path, caplog):
+    path = tmp_path / ".published-device-ids.plugin.hue.json"
+    path.write_text(json.dumps(["hue.abc", "hue_old"]))
+    plugin = Hue()
+    with caplog.at_level("WARNING"):
+        plugin.enable_device_persistence(str(path))
+    assert plugin._devices.snapshot() == {"hue.abc"}
+    assert "hue_old" in caplog.text
+    # Rewritten without it, so it is said once.
+    assert json.loads(path.read_text()) == ["hue.abc"]
