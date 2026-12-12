@@ -55,9 +55,12 @@ DEVICE_TOPICS: tuple[str, ...] = (
 
 def instance_of(plugin_id: str) -> str:
     """The instance a plugin id names: ``plugin.hue`` → ``hue``, ``core.glue``
-    and ``core.mode`` → ``core``; anything else as it is."""
+    and ``core.mode`` → ``core``; anything else as it is. A plugin is never
+    ``core``: ``plugin.core`` names no instance (it stays as it is, which is
+    none), as core has it."""
     if plugin_id.startswith("plugin."):
-        return plugin_id[len("plugin.") :]
+        rest = plugin_id[len("plugin.") :]
+        return plugin_id if rest == "core" else rest
     if plugin_id == "core" or plugin_id.startswith("core."):
         return "core"
     return plugin_id

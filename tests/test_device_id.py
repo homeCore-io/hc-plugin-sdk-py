@@ -19,6 +19,7 @@ from homecore_plugin_sdk.device_id import (
     DEVICE_TOPICS,
     LOCAL_ID_MAX,
     instance_of,
+    valid_instance,
     split,
     valid_local_id,
 )
@@ -32,6 +33,9 @@ def test_a_plugin_id_names_its_instance():
     assert instance_of("core.glue") == "core"
     assert instance_of("core.mode") == "core"
     assert instance_of("hue") == "hue"
+    # A plugin is never core: plugin.core names no instance, as core has it.
+    assert instance_of("plugin.core") == "plugin.core"
+    assert not valid_instance(instance_of("plugin.core"))
 
 
 def test_ids_are_safe_everywhere_as_they_are():
@@ -150,6 +154,16 @@ def test_device_id_puts_the_instance_on_a_local_id():
         plugin.device_id("A b")
     with pytest.raises(ValueError):
         plugin.device_id("a" * (LOCAL_ID_MAX + 1))
+
+
+def test_device_id_says_whether_the_plugin_id_or_the_local_id_is_wrong():
+    class Core(Hue):
+        PLUGIN_ID = "plugin.core"
+
+    with pytest.raises(ValueError, match="plugin id 'plugin.core' names no valid instance"):
+        Core().device_id("abc")
+    with pytest.raises(ValueError, match="not a valid local device id: 'A b'"):
+        Hue().device_id("A b")
 
 
 def test_a_device_with_an_instance_lives_in_its_branch():

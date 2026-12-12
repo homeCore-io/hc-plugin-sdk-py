@@ -65,13 +65,16 @@ from .capabilities import Action, Capabilities, Concurrency, ItemOp, RequiresRol
 from . import connection as connection
 from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError, instance_id
 from .device_id import (
+    INSTANCE_MAX,
     DeviceTopic,
     _not_a_device_id,
     device_id_for,
     device_topic,
+    instance_of,
     local_id,
     parse_device_topic,
     split,
+    valid_instance,
 )
 from .notices import NoticeLevel, PluginNotice, PluginNotices
 from .persistence import DeviceTracker, ReconcileReport, scoped_snapshot_path
@@ -379,8 +382,15 @@ class PluginBase(ABC):
         SDK builds every topic from the id, so nothing else changes.
 
         :raises ValueError: for a local id outside ``a-z 0-9 _ -``, not
-            starting with a letter or digit, or longer than 64.
+            starting with a letter or digit, or longer than 64; or a plugin id
+            that names no valid instance. The message says which.
         """
+        if not valid_instance(instance_of(self.PLUGIN_ID)):
+            raise ValueError(
+                f"plugin id {self.PLUGIN_ID!r} names no valid instance, so its "
+                "devices can have no ids (plugin.<a-z 0-9 ->, at most "
+                f"{INSTANCE_MAX}, not plugin.core)"
+            )
         out = device_id_for(self.PLUGIN_ID, local)
         if out is None:
             raise ValueError(
