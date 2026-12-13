@@ -42,6 +42,8 @@ import os
 import threading
 from dataclasses import dataclass, field
 
+from .device_id import split
+
 logger = logging.getLogger(__name__)
 
 
@@ -97,12 +99,26 @@ class DeviceTracker:
         the plugin still works — but it does silently cost the ability to retire
         devices from earlier runs, so it must not pass unnoticed.
         """
+        bad: list[str] = []
         try:
             with open(path, "r") as f:
                 ids = json.load(f)
             if isinstance(ids, list):
+                ids = [str(i) for i in ids]
+                # An entry that is not `<instance>.<local id>` names no device
+                # core can have: it has no topics to clear and core refuses it.
+                # Said once, and the file rewritten without them.
+                bad = [i for i in ids if split(i) is None]
+                if bad:
+                    logger.warning(
+                        "device snapshot %s holds %d entries that are not device "
+                        "ids (<instance>.<local id>), dropped: %s",
+                        path,
+                        len(bad),
+                        ", ".join(sorted(bad)),
+                    )
                 with self._lock:
-                    self._ids.update(str(i) for i in ids)
+                    self._ids.update(i for i in ids if split(i) is not None)
                 logger.debug("loaded %d ids from device snapshot %s", len(ids), path)
             else:
                 logger.warning(
@@ -120,6 +136,8 @@ class DeviceTracker:
                 exc,
             )
         self._path = path
+        if bad:
+            self._save()
 
     def add(self, device_id: str) -> None:
         with self._lock:

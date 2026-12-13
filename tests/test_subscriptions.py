@@ -164,14 +164,14 @@ def test_a_reconnect_starts_over_but_keeps_the_notice_until_answers_come():
     plugin = Plugin()
     client = _running(plugin)
     client.on_connect(client, None, None, 0, None)
-    plugin.subscribe_commands("a")
-    plugin.subscribe_commands("b")
+    plugin.subscribe_commands("x.a")
+    plugin.subscribe_commands("x.b")
     mids = _mids(client)
-    client.on_subscribe(client, None, mids["homecore/devices/a/cmd"], [REFUSED], None)
-    client.on_subscribe(client, None, mids["homecore/devices/b/cmd"], [REFUSED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/x/a/cmd"], [REFUSED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/x/b/cmd"], [REFUSED], None)
     assert plugin._subscriptions.refused == {
-        "homecore/devices/a/cmd",
-        "homecore/devices/b/cmd",
+        "homecore/devices/x/a/cmd",
+        "homecore/devices/x/b/cmd",
     }
 
     client.on_disconnect(client, None, None, 7, None)
@@ -183,12 +183,12 @@ def test_a_reconnect_starts_over_but_keeps_the_notice_until_answers_come():
     assert _notice(plugin) is not None
 
     mids = _mids(client)
-    client.on_subscribe(client, None, mids["homecore/devices/a/cmd"], [GRANTED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/x/a/cmd"], [GRANTED], None)
     # b still unanswered on this connection: nothing refused, so it clears.
     assert _notice(plugin) is None
-    client.on_subscribe(client, None, mids["homecore/devices/b/cmd"], [REFUSED], None)
+    client.on_subscribe(client, None, mids["homecore/devices/x/b/cmd"], [REFUSED], None)
     assert _notice(plugin).message.startswith(
-        "The broker refused this plugin's subscription to homecore/devices/b/cmd:"
+        "The broker refused this plugin's subscription to homecore/devices/x/b/cmd:"
     )
 
 
@@ -196,22 +196,22 @@ def test_an_answer_owed_by_a_dropped_connection_is_not_pinned_on_another_topic()
     plugin = Plugin()
     client = _running(plugin)
     client.on_connect(client, None, None, 0, None)
-    plugin.subscribe_commands("a")
-    stale = _mids(client)["homecore/devices/a/cmd"]
+    plugin.subscribe_commands("x.a")
+    stale = _mids(client)["homecore/devices/x/a/cmd"]
 
     # The connection drops before the broker answered.
     client.on_disconnect(client, None, None, 7, None)
     client.on_socket_open(client, None, MagicMock())
     client.on_connect(client, None, None, 0, None)
 
-    # An answer carrying the old id names nothing now.
+    # An answer carrying the old packet id names nothing now.
     client.on_subscribe(client, None, stale, [REFUSED], None)
     assert _notice(plugin) is None
     assert plugin._subscriptions.refused == set()
 
     # The new connection's own answer still finds its topic.
-    client.on_subscribe(client, None, _mids(client)["homecore/devices/a/cmd"], [REFUSED], None)
-    assert plugin._subscriptions.refused == {"homecore/devices/a/cmd"}
+    client.on_subscribe(client, None, _mids(client)["homecore/devices/x/a/cmd"], [REFUSED], None)
+    assert plugin._subscriptions.refused == {"homecore/devices/x/a/cmd"}
 
 
 def test_management_and_state_subscriptions_are_checked_too():

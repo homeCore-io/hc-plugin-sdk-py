@@ -4,11 +4,8 @@ A device is ``<instance>.<local id>``: the instance is the plugin that
 provides it, as core named it at install (``hue``, ``hue-2``, ``core``); the
 local id is the plugin's own, unique within the instance. Its topics are
 ``homecore/devices/<instance>/<local id>/…``, so the broker can tell from the
-topic alone which plugin a device belongs to.
-
-An id without a valid instance (``hue_abc``, from before instances) keeps the
-flat topics, ``homecore/devices/<device id>/…``, so existing plugins are
-unaffected.
+topic alone which plugin a device belongs to. An id that is not
+``<instance>.<local id>`` has no topics.
 
 The same rules as core's ``hc-types`` ``device_id.rs``; keep them in step.
 """
@@ -58,9 +55,12 @@ DEVICE_TOPICS: tuple[str, ...] = (
 
 def instance_of(plugin_id: str) -> str:
     """The instance a plugin id names: ``plugin.hue`` → ``hue``, ``core.glue``
-    and ``core.mode`` → ``core``; anything else as it is."""
+    and ``core.mode`` → ``core``; anything else as it is. A plugin is never
+    ``core``: ``plugin.core`` names no instance (it stays as it is, which is
+    none), as core has it."""
     if plugin_id.startswith("plugin."):
-        return plugin_id[len("plugin.") :]
+        rest = plugin_id[len("plugin.") :]
+        return plugin_id if rest == "core" else rest
     if plugin_id == "core" or plugin_id.startswith("core."):
         return "core"
     return plugin_id
@@ -99,47 +99,47 @@ def split(device_id: str) -> tuple[str, str] | None:
 
 
 def device_topic(device_id: str, kind: str) -> str:
-    """The topic for *kind* (one of :data:`DEVICE_TOPICS`) of a device.
+    """The topic for *kind* (one of :data:`DEVICE_TOPICS`) of a device, in its
+    instance's branch: ``hue.x`` → ``homecore/devices/hue/x/cmd``.
 
-    A device id with an instance (``hue.x``) is in its instance's branch
-    (``homecore/devices/hue/x/cmd``); an id from before instances is flat
-    (``homecore/devices/hue_x/cmd``).
+    :raises ValueError: for an id that is not ``<instance>.<local id>``
+        (:func:`split`): such a device has no topics.
     """
     parts = split(device_id)
-    if parts is not None:
-        instance, local = parts
-        return f"homecore/devices/{instance}/{local}/{kind}"
-    # TRANSITION(plugin-identity): flat topic for an id without an instance;
-    # remove with the flat topics.
-    return f"homecore/devices/{device_id}/{kind}"
+    if parts is None:
+        raise ValueError(_not_a_device_id(device_id))
+    instance, local = parts
+    return f"homecore/devices/{instance}/{local}/{kind}"
+
+
+def _not_a_device_id(device_id: str) -> str:
+    """What to tell a plugin author about an id that is not
+    ``<instance>.<local id>``."""
+    return (
+        f"not a device id: {device_id!r} — a device id is <instance>.<local id> "
+        "(e.g. hue.abc); build it with PluginBase.device_id(local_id(...))"
+    )
 
 
 class DeviceTopic(NamedTuple):
     """A device topic read back: the device and what the topic is for."""
 
-    #: ``hue.x`` from a branch topic; the id as written from a flat one.
+    #: The device: ``hue.x`` from ``homecore/devices/hue/x/…``.
     device_id: str
     #: One of :data:`DEVICE_TOPICS`.
     kind: str
-    #: Whether it came in the instance's branch.
-    branch: bool
-
-    def is_transition_copy(self) -> bool:
-        """The flat copy of a command core also sends to a device with an
-        instance. Anything acting on a command acts on the branch one only."""
-        # TRANSITION(plugin-identity): goes when core stops doubling commands
-        # (sending a dotted id's command on the flat topic too).
-        return not self.branch and split(self.device_id) is not None
 
 
 def parse_device_topic(topic: str) -> DeviceTopic | None:
-    """Read a device topic of either shape: ``(device_id, kind, branch)``.
+    """Read a device topic, ``homecore/devices/<instance>/<local id>/<kind>``,
+    as ``(device_id, kind)``.
 
-    ``None`` for anything else, including filters (``+``, ``#``) and a branch
-    whose instance or local id is not valid. The shapes can't be confused:
-    what follows the device is one of :data:`DEVICE_TOPICS`, whose two-level
-    ones (``state/partial``, ``cmd/result``) are matched first, and no
-    one-level kind is ``partial`` or ``result``.
+    ``None`` for anything else, including filters (``+``, ``#``) and an
+    instance or local id that is not valid. What follows the device is one of
+    :data:`DEVICE_TOPICS`; the two-level ones (``state/partial``,
+    ``cmd/result``) are matched first, and no one-level kind is ``partial`` or
+    ``result``, so a local id that is also a kind's name
+    (``homecore/devices/hue/state/state``) still reads right.
     """
     prefix = "homecore/devices/"
     if not topic.startswith(prefix):
@@ -154,12 +154,8 @@ def parse_device_topic(topic: str) -> DeviceTopic | None:
     else:
         return None
     instance, slash, local = middle.partition("/")
-    if not slash:
-        # TRANSITION(plugin-identity): flat shape; remove with the flat
-        # topics (and `branch`).
-        return DeviceTopic(middle, kind, False) if middle else None
-    if valid_instance(instance) and valid_local_id(local):
-        return DeviceTopic(f"{instance}.{local}", kind, True)
+    if slash and valid_instance(instance) and valid_local_id(local):
+        return DeviceTopic(f"{instance}.{local}", kind)
     return None
 
 

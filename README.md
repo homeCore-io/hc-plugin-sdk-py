@@ -131,19 +131,12 @@ self.register_device_full(dev, "Desk Lamp", device_type="light")
 
 `local_id` lower-cases, turns anything outside `a-z 0-9 _ -` into `_` and
 returns `None` rather than cut an id longer than 64; `device_id` raises
-`ValueError` for an invalid local id. Topics follow the id: a device with an
-instance lives in your plugin's branch, `homecore/devices/hue/<local>/…`; an
-id without one (`hue_abc`, from before instances) keeps the flat
-`homecore/devices/hue_abc/…`, so existing plugins are unaffected. The SDK
-builds every topic itself (`device_topic(id, kind)`, `parse_device_topic` to
-read one back), and `on_command` gets the full `hue.<local>` id either way.
-
-<!-- TRANSITION(plugin-identity): this paragraph goes with previous_id, once every plugin is on the new ids. -->
-Moving an existing device to the new form? Register it under the new id with
-`previous_id="<old id>"` (on any `register_device*`): homeCore renames the
-device and its rules, history and scenes, and the SDK stops counting the old
-id as yours, so `reconcile_devices` won't unregister it. This option is
-transitional and will go once every plugin has moved.
+`ValueError` for an invalid local id. Topics follow the id: a device lives in
+your plugin's branch, `homecore/devices/hue/<local>/…`. The SDK builds every
+topic itself (`device_topic(id, kind)`, `parse_device_topic` to read one
+back), and `on_command` gets the full `hue.<local>` id. An id that is not
+`<instance>.<local id>` has no topics: every `register_device*` and
+`subscribe_commands` raises `ValueError` for one, before anything is sent.
 
 ## Installing it into homeCore
 
@@ -501,8 +494,7 @@ can be hours old, so don't count its arrival as a fresh reading. Overrides
 without `retain` are called as before.
 
 This needs a broader broker ACL than a normal plugin:
-`allow_sub = ["homecore/devices/+/state"]`, plus
-`"homecore/devices/+/+/state"` for devices whose id has an instance.
+`allow_sub = ["homecore/devices/+/+/state"]`.
 
 ## Your own screens
 
@@ -551,9 +543,9 @@ byte and its contents.
 | Method | Purpose |
 |---|---|
 | `device_id(local)` | `<instance>.<local>` for one of your devices; `ValueError` if invalid |
-| `register_device_full(id, name, device_type=, area=, capabilities=, previous_id=)` | Register. Everything optional but id and name |
-| `register_device_typed(id, name, device_type, area=, previous_id=)` | Register against a built-in type |
-| `register_device(id, name, capabilities, area=, previous_id=, …)` | Register with an explicit JSON Schema |
+| `register_device_full(id, name, device_type=, area=, capabilities=)` | Register. Everything optional but id and name |
+| `register_device_typed(id, name, device_type, area=)` | Register against a built-in type |
+| `register_device(id, name, capabilities, area=, …)` | Register with an explicit JSON Schema |
 | `register_device_schema(id, schema)` | Publish a schema separately |
 | `unregister_device(id)` | Retire it and clear its retained topics |
 | `publish_availability(id, bool)` | online / offline |

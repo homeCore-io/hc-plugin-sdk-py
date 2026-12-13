@@ -1006,7 +1006,7 @@ def _registration(plugin):
 def test_hardware_fields_ride_along_with_registration():
     p = _registration(_Hardware())
     p.register_device(
-        "dev1",
+        "hw.dev1",
         "Lamp",
         {"on": {"type": "boolean"}},
         manufacturer="Acme",
@@ -1022,7 +1022,7 @@ def test_hardware_fields_ride_along_with_registration():
 def test_omitted_hardware_is_absent_not_null():
     """Absent leaves what core already knows alone; null would blank it."""
     p = _registration(_Hardware())
-    p.register_device("dev1", "Lamp", {"on": {"type": "boolean"}})
+    p.register_device("hw.dev1", "Lamp", {"on": {"type": "boolean"}})
     sent = json.loads(p._client.publish.call_args[0][1])
     assert "manufacturer" not in sent
     assert "model" not in sent
@@ -1158,9 +1158,9 @@ def test_a_manifest_without_alert_kinds_does_not_mention_them():
 def test_set_alerts_publishes_the_whole_list_retained():
     plugin = _make_plugin()
     mock = _attach_mock_client(plugin)
-    plugin.set_alerts("wled_1", [PluginAlert("firmware_update", "out", key="17.0.0")])
+    plugin.set_alerts("wled.1", [PluginAlert("firmware_update", "out", key="17.0.0")])
     mock.publish.assert_called_once_with(
-        "homecore/devices/wled_1/alerts",
+        "homecore/devices/wled/1/alerts",
         json.dumps([{"topic": "firmware_update", "key": "17.0.0", "reason": "out"}]),
         qos=1,
         retain=True,
@@ -1180,23 +1180,23 @@ def test_set_plugin_alerts_publishes_to_the_plugin_topic():
 def test_an_empty_list_clears_and_is_published_and_forgotten():
     plugin = _make_plugin()
     mock = _attach_mock_client(plugin)
-    plugin.set_alerts("wled_1", [PluginAlert("firmware_update", "out")])
-    plugin.set_alerts("wled_1", [])
+    plugin.set_alerts("wled.1", [PluginAlert("firmware_update", "out")])
+    plugin.set_alerts("wled.1", [])
     # The empty list goes out — it is what clears the retained message.
-    assert _published(mock)[-1] == ("homecore/devices/wled_1/alerts", "[]", True)
+    assert _published(mock)[-1] == ("homecore/devices/wled/1/alerts", "[]", True)
     assert plugin._alerts == {}
 
 
 def test_the_last_list_per_topic_is_held():
     plugin = _make_plugin()
     _attach_mock_client(plugin)
-    plugin.set_alerts("a", [PluginAlert("k", "first")])
-    plugin.set_alerts("a", [PluginAlert("k", "second")])
-    plugin.set_alerts("b", [PluginAlert("k", "other")])
+    plugin.set_alerts("x.a", [PluginAlert("k", "first")])
+    plugin.set_alerts("x.a", [PluginAlert("k", "second")])
+    plugin.set_alerts("x.b", [PluginAlert("k", "other")])
     plugin.set_plugin_alerts([PluginAlert("p", "mine")])
     assert {t: json.loads(p)[0]["reason"] for t, p in plugin._alerts.items()} == {
-        "homecore/devices/a/alerts": "second",
-        "homecore/devices/b/alerts": "other",
+        "homecore/devices/x/a/alerts": "second",
+        "homecore/devices/x/b/alerts": "other",
         "homecore/plugins/plugin.test/alerts": "mine",
     }
 
@@ -1224,16 +1224,16 @@ def test_held_alerts_are_said_again_on_every_reconnect():
 
     # Set before the connect callback has fired: whatever became of that
     # publish, the list is held, so the connect says it again.
-    plugin.set_alerts("wled_1", [PluginAlert("firmware_update", "out")])
-    plugin.set_alerts("gone", [PluginAlert("x", "y")])
-    plugin.set_alerts("gone", [])
+    plugin.set_alerts("wled.1", [PluginAlert("firmware_update", "out")])
+    plugin.set_alerts("x.gone", [PluginAlert("x", "y")])
+    plugin.set_alerts("x.gone", [])
     client.publish.reset_mock()
 
     for _ in range(2):  # first connect, then a reconnect
         client.on_connect(client, None, None, 0, None)
     alert_publishes = [p for p in _published(client) if p[0].endswith("/alerts")]
     assert alert_publishes == [
-        ("homecore/devices/wled_1/alerts", json.dumps([{"topic": "firmware_update", "reason": "out"}]), True)
+        ("homecore/devices/wled/1/alerts", json.dumps([{"topic": "firmware_update", "reason": "out"}]), True)
     ] * 2
 
 
