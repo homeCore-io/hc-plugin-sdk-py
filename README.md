@@ -559,7 +559,8 @@ bug; here it is one.
 | Method | Purpose |
 |---|---|
 | `publish_state(id, state)` | Full state, retained |
-| `publish_state_partial(id, patch)` | Merge-patch — only the keys given |
+| `publish_state_partial(id, patch)` | Only the keys given; a `None` stays a null |
+| `removal_patch(*names)` | A partial that removes names you no longer publish |
 | `publish_state_for_command(id, state, cmd, fallback_source=)` | Full state, with provenance from the command |
 | `publish_state_partial_for_command(...)` | The partial equivalent |
 

@@ -1974,3 +1974,10 @@ class TestOnStateRetain(unittest.TestCase):
         plugin = Bad(broker_host="127.0.0.1", broker_port=1883)
         with self.assertLogs("homecore_plugin_sdk", level="ERROR"):
             plugin._on_message_handler(_state_msg("sensor.a", {"t": 1}, retain=False))
+
+
+def test_removal_patch_names_the_keys_homecore_removes():
+    from homecore_plugin_sdk import removal_patch
+
+    assert removal_patch("temp_c", "temp_f") == {"_hc": {"remove": ["temp_c", "temp_f"]}}
+    assert removal_patch() == {"_hc": {"remove": []}}

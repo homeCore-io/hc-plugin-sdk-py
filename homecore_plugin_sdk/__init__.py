@@ -87,6 +87,7 @@ from .subscriptions import SubscriptionAnswers
 __all__ = [
     "PluginBase",
     "MqttLogHandler",
+    "removal_patch",
     # Notices
     "PluginNotice",
     "PluginNotices",
@@ -130,7 +131,7 @@ __all__ = [
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.13"
+SDK_VERSION = "0.5.14"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -151,6 +152,17 @@ _REFUSED_RECONNECT_DELAY = (
 
 #: The most of an exception's message a management error reply carries.
 _MAX_ERROR_DETAIL = 500
+
+
+def removal_patch(*names: str) -> dict:
+    """A partial that takes attribute names out of the device's stored state:
+    ``{"_hc": {"remove": [...]}}``, for :meth:`PluginBase.publish_state_partial`.
+
+    For names a plugin no longer publishes (moved to the shared vocabulary):
+    homeCore keeps a ``None`` in a partial as a null, so sending the old name
+    as ``None`` would leave it there.
+    """
+    return {"_hc": {"remove": list(names)}}
 
 
 def _refresh_instance_id_after_fork() -> None:
@@ -426,12 +438,14 @@ class PluginBase(ABC):
         *,
         change: dict | None = None,
     ) -> None:
-        """Publish a partial state update (JSON merge-patch, QoS 1, not retained).
+        """Publish a partial state update (QoS 1, not retained): only the keys
+        given. A ``None`` is kept as a null (a value the device can't read
+        now); to take keys out, send :func:`removal_patch`.
 
         Use this for high-frequency sensors that send diffs rather than full state blobs.
 
         :param device_id: The canonical homeCore device identifier.
-        :param patch: Dict of attributes to merge into the current state.
+        :param patch: Dict of attributes to set in the current state.
         :param change: Optional ``_hc.change`` provenance payload.
         """
         topic = device_topic(device_id, "state/partial")
