@@ -232,7 +232,10 @@ def test_another_devices_state_is_read_from_its_branch():
     client = MagicMock()
     plugin._client = client
     plugin.subscribe_state("lutron.10")
-    client.subscribe.assert_called_once_with("homecore/devices/lutron/10/state", qos=1)
+    assert [c.args[0] for c in client.subscribe.call_args_list] == [
+        "homecore/devices/lutron/10/state",
+        "homecore/devices/lutron/10/state/partial",
+    ]
     plugin._on_message_handler(_msg("homecore/devices/lutron/10/state", b'{"on": false}'))
     assert seen == [("lutron.10", {"on": False})]
 
