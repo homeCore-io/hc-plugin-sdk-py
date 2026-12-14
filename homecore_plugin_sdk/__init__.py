@@ -131,7 +131,7 @@ __all__ = [
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.14"
+SDK_VERSION = "0.5.15"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -870,7 +870,9 @@ class PluginBase(ABC):
         """Receive *state* updates for a device this plugin does not own.
 
         For cross-device consumers — a thermostat that reads sensors belonging
-        to other plugins. Updates arrive on :meth:`on_state`.
+        to other plugins. Whole states arrive on :meth:`on_state`, and the
+        partial updates most plugins send between them on
+        :meth:`on_state_partial`.
 
         The broker ACL has to allow it: such a plugin needs
         ``allow_sub = ["homecore/devices/+/+/state"]``, which is broader than
@@ -890,15 +892,17 @@ class PluginBase(ABC):
                 return  # already asked for on this connection
             self._state_asked.add(device_id)
         self._subscribe(device_topic(device_id, "state"))
+        self._subscribe(device_topic(device_id, "state/partial"))
 
     def unsubscribe_state(self, device_id: str) -> None:
-        topic = device_topic(device_id, "state")
+        topics = [device_topic(device_id, "state"), device_topic(device_id, "state/partial")]
         with self._state_lock:
             self._state_devices.discard(device_id)
             self._state_asked.discard(device_id)
-        if self._client is not None:
-            self._client.unsubscribe(topic)
-        self._subscriptions.forget(topic)
+        for topic in topics:
+            if self._client is not None:
+                self._client.unsubscribe(topic)
+            self._subscriptions.forget(topic)
 
     def publish_event(self, event_type: str, payload: dict) -> None:
         """Publish a structured event (QoS 1, not retained).
@@ -1210,6 +1214,18 @@ class PluginBase(ABC):
         Overrides without one are called as before.
         """
 
+    def on_state_partial(self, device_id: str, patch: dict) -> None:
+        """Part of the state of a device you subscribed to with
+        :meth:`subscribe_state` changed: only the keys given.
+
+        Apply it to the last whole state :meth:`on_state` gave. A key whose
+        value is ``None`` is still there, with no value; keys listed in
+        ``patch["_hc"]["remove"]`` are gone (see :func:`removal_patch`), and
+        ``_hc`` is never an attribute. Partials are not retained: on
+        (re)subscribing only the whole state comes back, so a consumer that
+        needs the current value at once reads it from homeCore's API.
+        """
+
     def extract_command_change(self, command_payload: dict) -> dict | None:
         """Extract ``_hc.command`` metadata from a decoded homeCore command payload."""
         if not isinstance(command_payload, dict):
@@ -1313,6 +1329,7 @@ class PluginBase(ABC):
                     self._state_asked = set(following)
                 for device_id in following:
                     self._subscribe(device_topic(device_id, "state"))
+                    self._subscribe(device_topic(device_id, "state/partial"))
                 self._republish_alerts()
                 if self._management_enabled:
                     self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
@@ -1428,6 +1445,17 @@ class PluginBase(ABC):
                             self.on_state(device_id, state)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
                         logger.exception("on_state failed for %s", device_id)
+                return
+            if dt.kind == "state/partial":
+                try:
+                    patch = json.loads(msg.payload)
+                except (json.JSONDecodeError, ValueError):
+                    return
+                if isinstance(patch, dict):
+                    try:
+                        self.on_state_partial(device_id, patch)
+                    except Exception:  # noqa: BLE001 - one bad state must not end the loop
+                        logger.exception("on_state_partial failed for %s", device_id)
                 return
             return
         if msg.topic.startswith("homecore/devices/"):

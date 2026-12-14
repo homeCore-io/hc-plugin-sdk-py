@@ -1976,6 +1976,38 @@ class TestOnStateRetain(unittest.TestCase):
             plugin._on_message_handler(_state_msg("sensor.a", {"t": 1}, retain=False))
 
 
+class TestOnStatePartial(unittest.TestCase):
+    def test_subscribing_asks_for_whole_and_partial_states(self):
+        plugin = ConcretePlugin(broker_host="127.0.0.1", broker_port=1883)
+        asked = []
+        plugin._subscribe = asked.append
+        plugin.subscribe_state("sensor.a")
+        self.assertEqual(asked, ["homecore/devices/sensor/a/state", "homecore/devices/sensor/a/state/partial"])
+
+    def test_a_partial_goes_to_on_state_partial_not_on_state(self):
+        whole, parts = [], []
+
+        class Follower(ConcretePlugin):
+            def on_state(self, device_id, state):
+                whole.append(state)
+
+            def on_state_partial(self, device_id, patch):
+                parts.append((device_id, patch))
+
+        plugin = Follower(broker_host="127.0.0.1", broker_port=1883)
+        msg = _make_msg(device_topic("sensor.a", "state/partial"), json.dumps({"t": 22}).encode())
+        msg.retain = False
+        plugin._on_message_handler(msg)
+        self.assertEqual(whole, [])
+        self.assertEqual(parts, [("sensor.a", {"t": 22})])
+
+    def test_a_plugin_without_on_state_partial_ignores_partials(self):
+        plugin = ConcretePlugin(broker_host="127.0.0.1", broker_port=1883)
+        msg = _make_msg(device_topic("sensor.a", "state/partial"), b'{"t": 1}')
+        msg.retain = False
+        plugin._on_message_handler(msg)  # no error
+
+
 def test_removal_patch_names_the_keys_homecore_removes():
     from homecore_plugin_sdk import removal_patch
 
