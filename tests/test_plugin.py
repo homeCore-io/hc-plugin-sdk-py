@@ -2008,6 +2008,48 @@ class TestOnStatePartial(unittest.TestCase):
         plugin._on_message_handler(msg)  # no error
 
 
+class TestTimeZone(unittest.TestCase):
+    def setUp(self):
+        self._tz = os.environ.get("TZ")
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+
+    def test_the_house_time_zone_is_applied_and_told_once(self):
+        told = []
+
+        class Clocked(ConcretePlugin):
+            def on_time_zone(self, name):
+                told.append(name)
+
+        plugin = Clocked(broker_host="127.0.0.1", broker_port=1883)
+        self.assertIsNone(plugin.time_zone)
+        for _ in range(2):
+            plugin._on_message_handler(_make_msg("homecore/system/tz", b"America/Chicago"))
+        self.assertEqual(plugin.time_zone, "America/Chicago")
+        self.assertEqual(told, ["America/Chicago"])
+        self.assertEqual(os.environ["TZ"], "America/Chicago")
+        self.assertEqual(time.strftime("%Z", time.localtime(1_750_000_000)), "CDT")
+
+    def test_a_zone_this_machine_does_not_know_is_still_told(self):
+        told = []
+
+        class Clocked(ConcretePlugin):
+            def on_time_zone(self, name):
+                told.append(name)
+
+        os.environ["TZ"] = "UTC"
+        plugin = Clocked(broker_host="127.0.0.1", broker_port=1883)
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING"):
+            plugin._on_message_handler(_make_msg("homecore/system/tz", b"Mars/Olympus_Mons"))
+        self.assertEqual(told, ["Mars/Olympus_Mons"])
+        self.assertEqual(os.environ["TZ"], "UTC")
+
+
 def test_removal_patch_names_the_keys_homecore_removes():
     from homecore_plugin_sdk import removal_patch
 

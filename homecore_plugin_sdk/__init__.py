@@ -128,6 +128,9 @@ __all__ = [
     "DeviceTopic",
 ]
 
+#: Where core keeps the house's time zone (retained, an IANA name).
+TIME_ZONE_TOPIC = "homecore/system/tz"
+
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
@@ -274,6 +277,8 @@ class PluginBase(ABC):
         # REST access from core, once it has sent it (see on_api_access).
         self._api_access: ApiAccess | None = None
         self._api_access_ready = threading.Event()
+        # The house's time zone, from core (homecore/system/tz), once heard.
+        self._time_zone: str | None = None
 
         # Connects, replaced connections and a refused login, for the
         # heartbeat and the connection notices.
@@ -1176,6 +1181,40 @@ class PluginBase(ABC):
         """
         return None
 
+    @property
+    def time_zone(self) -> str | None:
+        """The house's time zone (an IANA name such as ``America/New_York``),
+        as homeCore says it; None until heard, or from a homeCore too old to
+        say it."""
+        return self._time_zone
+
+    def on_time_zone(self, name: str) -> None:
+        """homeCore said the house's time zone, at connect or after an admin
+        changed it. The process already uses it (``TZ``, so log lines and
+        ``time.localtime`` are in the house's zone); override to pass it on,
+        to a device that keeps its own clock, say."""
+
+    def _apply_time_zone(self, payload: bytes) -> None:
+        name = payload.decode("utf-8", errors="replace").strip()
+        if not name or name == self._time_zone:
+            return
+        try:
+            from zoneinfo import ZoneInfo
+
+            ZoneInfo(name)
+        except Exception:  # noqa: BLE001 - not a zone this machine knows
+            logger.warning("homeCore's time zone %r isn't one this machine knows; the process keeps its own", name)
+        else:
+            os.environ["TZ"] = name
+            if hasattr(time, "tzset"):
+                time.tzset()
+        self._time_zone = name
+        logger.info("House time zone: %s", name)
+        try:
+            self.on_time_zone(name)
+        except Exception:  # noqa: BLE001 - a plugin bug must not kill the loop
+            logger.exception("on_time_zone raised")
+
     def on_api_access(self, url: str, key: str, scopes: list[str]) -> None:
         """homeCore has sent this plugin REST access: its API base *url*, a
         bearer *key*, and the *scopes* the key carries.
@@ -1330,6 +1369,9 @@ class PluginBase(ABC):
                 for device_id in following:
                     self._subscribe(device_topic(device_id, "state"))
                     self._subscribe(device_topic(device_id, "state/partial"))
+                # The house's time zone, retained by core, as the Rust SDK
+                # does: applied to this process and told to on_time_zone.
+                self._subscribe(TIME_ZONE_TOPIC)
                 self._republish_alerts()
                 if self._management_enabled:
                     self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
@@ -1404,6 +1446,9 @@ class PluginBase(ABC):
 
     def _on_message_handler(self, msg: Any) -> None:
         """Route an incoming MQTT message.  Extracted for unit-testability."""
+        if msg.topic == TIME_ZONE_TOPIC:
+            self._apply_time_zone(msg.payload)
+            return
         # A device's topics: `homecore/devices/{instance}/{local}/…`.
         dt = parse_device_topic(msg.topic)
         if dt is not None:
