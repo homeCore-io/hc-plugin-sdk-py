@@ -111,8 +111,9 @@ class DeviceTracker:
                 bad = [i for i in ids if split(i) is None]
                 if bad:
                     logger.warning(
-                        "device snapshot %s holds %d entries that are not device "
-                        "ids (<instance>.<local id>), dropped: %s",
+                        "The plugin's list of published devices %s holds %d entries that "
+                        "are not device ids (<instance>.<local id>, as homeCore before 0.3 "
+                        "wrote them); dropping them and writing the file again without: %s",
                         path,
                         len(bad),
                         ", ".join(sorted(bad)),
@@ -122,16 +123,19 @@ class DeviceTracker:
                 logger.debug("loaded %d ids from device snapshot %s", len(ids), path)
             else:
                 logger.warning(
-                    "device snapshot %s is not a list — devices registered in "
-                    "earlier runs cannot be reconciled and will linger in homeCore",
+                    "The plugin's list of published devices %s is not a JSON list, so "
+                    "devices registered in earlier runs that are gone now are not removed "
+                    "from homeCore. Remove such devices in homeCore by hand; the file is "
+                    "written again as devices register",
                     path,
                 )
         except FileNotFoundError:
             logger.debug("no device snapshot at %s yet — first run", path)
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning(
-                "cannot read device snapshot %s (%s) — devices registered in "
-                "earlier runs cannot be reconciled and will linger in homeCore",
+                "Could not read the plugin's list of published devices %s (%s), so "
+                "devices registered in earlier runs that are gone now are not removed "
+                "from homeCore. Remove such devices in homeCore by hand",
                 path,
                 exc,
             )
@@ -183,4 +187,9 @@ class DeviceTracker:
                 json.dump(ordered, f, indent=2)
             os.replace(tmp, self._path)
         except OSError as exc:
-            logger.warning("device snapshot write failed (%s): %s", self._path, exc)
+            logger.warning(
+                "Could not save the plugin's list of published devices to %s: %s. After a "
+                "restart, devices that went away meanwhile may not be removed from homeCore",
+                self._path,
+                exc,
+            )

@@ -859,9 +859,21 @@ class PluginBase(ABC):
             try:
                 self.unregister_device(device_id)
                 unregistered.append(device_id)
-                logger.info("unregistered stale device %s", device_id)
+                logger.info(
+                    "Plugin %s removed device %s from homeCore: it was registered before "
+                    "but its system no longer reports it",
+                    self.PLUGIN_ID,
+                    device_id,
+                )
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
-                logger.warning("failed to unregister stale device %s: %s", device_id, exc)
+                logger.warning(
+                    "Plugin %s could not remove device %s from homeCore, though its system "
+                    "no longer reports it: %s. It stays in the plugin's list and is tried "
+                    "again at the next check",
+                    self.PLUGIN_ID,
+                    device_id,
+                    exc,
+                )
 
         if unknown:
             logger.debug(
@@ -997,9 +1009,20 @@ class PluginBase(ABC):
         try:
             loaded = ui.load(directory, version)
         except UiError as exc:
-            logger.warning("No plugin UI offered (%s): %s", directory, exc)
+            logger.warning(
+                "No plugin UI offered by plugin %s: its UI folder %s could not be used "
+                "(%s). The app shows its generic screens for this plugin",
+                self.PLUGIN_ID,
+                directory,
+                exc,
+            )
             return self
-        logger.info("Serving the plugin's own UI from %s (build %s)", directory, loaded.build)
+        logger.info(
+            "Plugin %s offers its own screens to the app from %s (build %s)",
+            self.PLUGIN_ID,
+            directory,
+            loaded.build,
+        )
         self._ui = loaded
         self._ui_dir = directory
         if self._management_enabled:
@@ -1145,11 +1168,20 @@ class PluginBase(ABC):
         try:
             self.on_stop()
         except Exception:  # noqa: BLE001 - stopping must not fail on a hook
-            logger.exception("on_stop raised; stopping anyway")
+            logger.exception(
+                "Plugin %s's own on_stop hook raised while the plugin was stopping; "
+                "it stops anyway, marking its devices offline",
+                self.PLUGIN_ID,
+            )
         for device_id in sorted(self._devices.snapshot()):
             self.publish_availability(device_id, False)
         self.publish_plugin_status("offline")
-        logger.info("Plugin %s stopped; its devices are offline", self.PLUGIN_ID)
+        logger.info(
+            "Plugin %s stopping as asked: its %d devices and the plugin itself are "
+            "marked offline in homeCore before it disconnects",
+            self.PLUGIN_ID,
+            len(self._devices),
+        )
         if self._client is not None:
             # Queued after the messages above, so they go out first.
             self._client.disconnect()
@@ -1203,17 +1235,33 @@ class PluginBase(ABC):
 
             ZoneInfo(name)
         except Exception:  # noqa: BLE001 - not a zone this machine knows
-            logger.warning("homeCore's time zone %r isn't one this machine knows; the process keeps its own", name)
+            logger.warning(
+                "Plugin %s did not switch to the house time zone %r from homeCore: this "
+                "machine's time zone data does not know it, so the process keeps its own "
+                "zone (log times and time.localtime stay in it)",
+                self.PLUGIN_ID,
+                name,
+            )
         else:
             os.environ["TZ"] = name
             if hasattr(time, "tzset"):
                 time.tzset()
         self._time_zone = name
-        logger.info("House time zone: %s", name)
+        logger.info(
+            "Plugin %s: homeCore says the house time zone is %s; passing it to the "
+            "plugin's on_time_zone",
+            self.PLUGIN_ID,
+            name,
+        )
         try:
             self.on_time_zone(name)
         except Exception:  # noqa: BLE001 - a plugin bug must not kill the loop
-            logger.exception("on_time_zone raised")
+            logger.exception(
+                "Plugin %s's own on_time_zone hook raised for the time zone %s; the SDK "
+                "carries on, and the hook is called again when the zone changes",
+                self.PLUGIN_ID,
+                name,
+            )
 
     def on_api_access(self, url: str, key: str, scopes: list[str]) -> None:
         """homeCore has sent this plugin REST access: its API base *url*, a
@@ -1349,7 +1397,11 @@ class PluginBase(ABC):
         def _on_connect(c, userdata, flags, reason_code, properties):
             if reason_code == 0:
                 logger.info(
-                    "Connected to broker at %s:%s", self.broker_host, self.broker_port
+                    "Plugin %s connected to homeCore's broker at %s:%s; subscribing to "
+                    "its topics again and republishing its alerts and capabilities",
+                    self.PLUGIN_ID,
+                    self.broker_host,
+                    self.broker_port,
                 )
                 self._connection.connected()
                 self._subscriptions.connected()
@@ -1380,7 +1432,12 @@ class PluginBase(ABC):
             else:
                 wait = self._connection.login_refused(str(reason_code))
                 logger.error(
-                    "Broker refused the login (reason_code=%s); retrying in %ss",
+                    "homeCore's broker at %s:%s refused the login of plugin %s (%s). "
+                    "Check the plugin's broker password in homeCore; trying again in %ss, "
+                    "more slowly each time",
+                    self.broker_host,
+                    self.broker_port,
+                    self.PLUGIN_ID,
                     reason_code,
                     wait,
                 )
@@ -1409,14 +1466,23 @@ class PluginBase(ABC):
             # place, however soon after connecting it comes.
             if self._connection.disconnected(initiated=self._stopping):
                 logger.warning(
-                    "Disconnected within %ss of connecting (reason_code=%s): another "
-                    "client with the id %s may be taking this one's place",
+                    "Plugin %s was disconnected from the broker within %ss of connecting "
+                    "(%s); another client may be using the client id %s, such as a second "
+                    "copy of this plugin. Reconnecting",
+                    self.PLUGIN_ID,
                     connection.REPLACED_WITHIN_S,
                     reason_code,
                     self.PLUGIN_ID,
                 )
             elif reason_code != 0:
-                logger.warning("Disconnected from broker (reason_code=%s); will reconnect", reason_code)
+                logger.warning(
+                    "Plugin %s was disconnected from homeCore's broker at %s:%s (%s); "
+                    "reconnecting",
+                    self.PLUGIN_ID,
+                    self.broker_host,
+                    self.broker_port,
+                    reason_code,
+                )
 
         client.on_connect = _on_connect
         client.on_message = _on_message
@@ -1432,7 +1498,13 @@ class PluginBase(ABC):
             signal.signal(signal.SIGTERM, lambda _sig, _frame: self.stop())
 
         client.connect(self.broker_host, self.broker_port, keepalive=60)
-        logger.info("Plugin %s entering event loop", self.PLUGIN_ID)
+        logger.info(
+            "Plugin %s starting its event loop: connecting to homeCore's broker at %s:%s "
+            "and handling its messages",
+            self.PLUGIN_ID,
+            self.broker_host,
+            self.broker_port,
+        )
         try:
             client.loop_forever()
         except KeyboardInterrupt:
@@ -1469,7 +1541,10 @@ class PluginBase(ABC):
                 except Exception:  # noqa: BLE001 - one bad command must not end the loop
                     total = self.dropped_command()
                     logger.exception(
-                        "on_command failed for %s; command dropped (%d dropped so far)",
+                        "Plugin %s's on_command raised for a command to device %s, so the "
+                        "command was dropped (%d dropped so far); the plugin carries on "
+                        "with the next one",
+                        self.PLUGIN_ID,
                         device_id,
                         total,
                     )
@@ -1489,7 +1564,12 @@ class PluginBase(ABC):
                         else:
                             self.on_state(device_id, state)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
-                        logger.exception("on_state failed for %s", device_id)
+                        logger.exception(
+                            "Plugin %s's on_state raised for a state update of device %s; "
+                            "that update is skipped and the plugin carries on",
+                            self.PLUGIN_ID,
+                            device_id,
+                        )
                 return
             if dt.kind == "state/partial":
                 try:
@@ -1500,15 +1580,23 @@ class PluginBase(ABC):
                     try:
                         self.on_state_partial(device_id, patch)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
-                        logger.exception("on_state_partial failed for %s", device_id)
+                        logger.exception(
+                            "Plugin %s's on_state_partial raised for a partial state update "
+                            "of device %s; that update is skipped and the plugin carries on",
+                            self.PLUGIN_ID,
+                            device_id,
+                        )
                 return
             return
         if msg.topic.startswith("homecore/devices/"):
             # Nothing this plugin subscribes to has another shape; a broker
             # that hands one over anyway is worth knowing about.
             logger.warning(
-                "ignoring a message on %s: not a device topic "
-                "(homecore/devices/<instance>/<local id>/<kind>)",
+                "Plugin %s is ignoring a message on %s: it is under homecore/devices/ but "
+                "is not a device topic (homecore/devices/<instance>/<local id>/<kind>), "
+                "such as the flat topics of homeCore before 0.3. Whoever sends it should "
+                "use the device's own topic",
+                self.PLUGIN_ID,
                 msg.topic,
             )
             return
@@ -1529,7 +1617,12 @@ class PluginBase(ABC):
 
     def _publish(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> None:
         if self._client is None:
-            logger.warning("publish called before run(): topic=%s", topic)
+            logger.warning(
+                "Plugin %s did not publish on %s: it is not connected yet (publish called "
+                "before run()). Publish from on_connect or later",
+                self.PLUGIN_ID,
+                topic,
+            )
             return
         logger.debug("publish topic=%s retain=%s", topic, retain)
         self._client.publish(topic, payload, qos=qos, retain=retain)
@@ -1560,7 +1653,11 @@ class PluginBase(ABC):
             # never comes. Raising is how a Python handler reports a failure,
             # so the reply carries the message.
             logger.exception(
-                "management handler for %s raised (request_id=%s)", action, request_id
+                "Plugin %s's handler for the management action %r (request %s) raised; "
+                "homeCore is answered with the error and the plugin carries on",
+                self.PLUGIN_ID,
+                action,
+                request_id,
             )
             detail = str(exc)
             if len(detail) > _MAX_ERROR_DETAIL:
@@ -1680,11 +1777,20 @@ class PluginBase(ABC):
         scopes = [str(s) for s in scopes] if isinstance(scopes, list) else []
         self._api_access = ApiAccess(url=url.rstrip("/"), key=key, scopes=scopes)
         self._api_access_ready.set()
-        logger.info("homeCore granted REST access at %s (%d scopes)", url, len(scopes))
+        logger.info(
+            "homeCore gave plugin %s access to its REST API at %s, with scopes: %s",
+            self.PLUGIN_ID,
+            self._api_access.url,
+            ", ".join(scopes) if scopes else "none",
+        )
         try:
             self.on_api_access(self._api_access.url, key, scopes)
         except Exception:  # noqa: BLE001 - a plugin bug must not kill the loop
-            logger.exception("on_api_access raised")
+            logger.exception(
+                "Plugin %s's own on_api_access hook raised. The SDK still keeps the access "
+                "(plugin.api_access) and answers homeCore",
+                self.PLUGIN_ID,
+            )
         self._respond(request_id)
 
     def _handle_set_config(self, payload: dict, request_id: str) -> None:
@@ -1762,7 +1868,13 @@ class PluginBase(ABC):
             else:
                 result = self.on_action(action, params, None)
         except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
-            logger.exception("action %s raised", action)
+            logger.exception(
+                "Plugin %s's on_action raised for the action %r (request %s); homeCore "
+                "is answered with the error",
+                self.PLUGIN_ID,
+                action,
+                request_id,
+            )
             self._respond(request_id, error=f"action failed: {exc}")
             return
 
@@ -1838,7 +1950,13 @@ class PluginBase(ABC):
             try:
                 self.on_action(declared.id, params, ctx)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("streaming action %s raised", declared.id)
+                logger.exception(
+                    "Plugin %s's streaming action %r (request %s) raised; its stream is "
+                    "ended with the error",
+                    self.PLUGIN_ID,
+                    declared.id,
+                    request_id,
+                )
                 error = exc
             finally:
                 # Guarantees exactly one terminal stage even if the handler
@@ -1847,7 +1965,13 @@ class PluginBase(ABC):
                 try:
                     ctx._finalize(error)
                 except Exception:  # noqa: BLE001
-                    logger.exception("could not end the stream for %s", declared.id)
+                    logger.exception(
+                        "Plugin %s could not send the final event of the stream for action "
+                        "%r (request %s); whoever is watching may see no end to it",
+                        self.PLUGIN_ID,
+                        declared.id,
+                        request_id,
+                    )
                 finally:
                     with self._streams_lock:
                         self._active_streams.pop(request_id, None)
