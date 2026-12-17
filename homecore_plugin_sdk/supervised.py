@@ -52,8 +52,8 @@ def watch(plugin_id: str) -> None:
     if core is None:
         if var is not None:
             logger.info(
-                "%s: started by homeCore through another process, so not "
-                "watching for homeCore stopping",
+                "Plugin %s was started by homeCore through another process (its parent "
+                "is not homeCore), so it does not stop by itself when homeCore stops",
                 plugin_id,
             )
         return
@@ -63,8 +63,9 @@ def watch(plugin_id: str) -> None:
             time.sleep(EVERY_S)
             if os.getppid() != core:
                 msg = (
-                    f"{plugin_id}: homeCore (pid {core}), which started this plugin, "
-                    "has stopped; stopping too, so the next homeCore's copy runs alone"
+                    f"homeCore (pid {core}), which started plugin {plugin_id}, has "
+                    "stopped; the plugin stops too, so the copy the next homeCore "
+                    "starts runs alone"
                 )
                 # Its output went to core, which is gone: writing may fail, and
                 # mustn't keep the plugin from stopping.

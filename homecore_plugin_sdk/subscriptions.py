@@ -140,9 +140,9 @@ class SubscriptionAnswers:
             refused_now = set(self._refused)
         for topic in newly_refused:
             logger.error(
-                "The broker refused this plugin's subscription: nothing on that "
-                "topic will arrive. Check the broker's permissions for this plugin "
-                "(topic=%s)",
+                "The broker refused this plugin's subscription to %s, so nothing on "
+                "that topic reaches the plugin; the plugin page shows a notice. "
+                "Check the broker's permissions for this plugin",
                 topic,
             )
         # Outside the lock: the notices callback publishes a heartbeat.
