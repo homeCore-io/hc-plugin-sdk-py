@@ -88,6 +88,7 @@ __all__ = [
     "PluginBase",
     "MqttLogHandler",
     "removal_patch",
+    "command_id",
     # Notices
     "PluginNotice",
     "PluginNotices",
@@ -134,7 +135,7 @@ TIME_ZONE_TOPIC = "homecore/system/tz"
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.16"
+SDK_VERSION = "0.5.17"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -166,6 +167,39 @@ def removal_patch(*names: str) -> dict:
     as ``None`` would leave it there.
     """
     return {"_hc": {"remove": list(names)}}
+
+
+def command_id(command: Any) -> str | None:
+    """A command's own id, ``_hc.command_id``, as homeCore stamped it.
+
+    ``None`` for a command from a homeCore older than command ids. Read it
+    before handing the command to a queue, and pass it (or the command) to
+    :meth:`PluginBase.publish_command_result`, so homeCore settles exactly
+    this command.
+    """
+    if not isinstance(command, dict):
+        return None
+    hc = command.get("_hc")
+    if not isinstance(hc, dict):
+        return None
+    value = hc.get("command_id")
+    return value if isinstance(value, str) else None
+
+
+# For methods whose ``command_id`` parameter hides the function.
+_command_id_of = command_id
+
+
+def _with_command_id(patch: Any, command: Any) -> Any:
+    """*patch* carrying *command*'s id in ``_hc``, so homeCore ties the state
+    to that command."""
+    cid = command_id(command)
+    if cid is None or not isinstance(patch, dict):
+        return patch
+    out = dict(patch)
+    hc = out.get("_hc")
+    out["_hc"] = {**(hc if isinstance(hc, dict) else {}), "command_id": cid}
+    return out
 
 
 def _refresh_instance_id_after_fork() -> None:
@@ -487,10 +521,12 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a partial state update caused by a homeCore command."""
+        """Publish a partial state update caused by a homeCore command.
+
+        It carries the command's id, so homeCore confirms that command."""
         self.publish_state_partial(
             device_id,
-            patch,
+            _with_command_id(patch, command_payload),
             change=self.change_from_command(
                 command_payload,
                 fallback_source=fallback_source,
@@ -671,24 +707,36 @@ class PluginBase(ABC):
         ok: bool,
         code: str | None = None,
         message: str | None = None,
+        *,
+        command: dict | None = None,
+        command_id: str | None = None,
     ) -> None:
         """Say how a command to *device_id* went, once you have acted on it.
 
-        Publishes ``{"ok", "code"?, "message"?}`` to
+        Publishes ``{"ok", "code"?, "message"?, "command_id"?}`` to
         the device's ``cmd/result`` topic (QoS 1, not retained).
-        homeCore matches it to the latest unconfirmed command to that device:
+        Pass the *command* answered (or its *command_id*, read with
+        :func:`command_id` before queuing it): homeCore then settles exactly
+        that command, and ignores an answer for one it no longer waits on.
+        Without either, homeCore settles the oldest command to the device it
+        still waits on, which a late answer can get wrong.
         ``ok=False`` marks the command failed, with *message* shown to the
         operator; ``ok=True`` confirms it even when the device's state did not
         change. Optional — a state update after the command also confirms it.
 
         :param code: Short machine-readable reason, e.g. ``"unreachable"``.
         :param message: Plain-language explanation for the operator.
+        :param command: The command payload answered.
+        :param command_id: The answered command's id, if *command* is gone.
         """
         result: dict[str, Any] = {"ok": bool(ok)}
         if code is not None:
             result["code"] = code
         if message is not None:
             result["message"] = message
+        cid = command_id if command_id is not None else _command_id_of(command)
+        if cid is not None:
+            result["command_id"] = cid
         self._publish(
             device_topic(device_id, "cmd/result"),
             json.dumps(result),

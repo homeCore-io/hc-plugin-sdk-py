@@ -408,3 +408,32 @@ def test_publish_command_result():
         "code": "unreachable",
         "message": "The bridge did not answer.",
     }
+
+
+def test_a_command_result_names_its_command():
+    from homecore_plugin_sdk import command_id
+
+    plugin = Plugin()
+    client = MagicMock()
+    plugin._client = client
+    cmd = {"on": True, "_hc": {"command_id": "c-1"}}
+    assert command_id(cmd) == "c-1"
+    assert command_id({"on": True}) is None
+    plugin.publish_command_result("light.01", True, command=cmd)
+    plugin.publish_command_result("light.01", False, code="busy", command_id="c-2")
+    plugin.publish_command_result("light.01", True, command={"on": True})
+    sent = [json.loads(c[0][1]) for c in client.publish.call_args_list]
+    assert sent[0] == {"ok": True, "command_id": "c-1"}
+    assert sent[1] == {"ok": False, "code": "busy", "command_id": "c-2"}
+    assert sent[2] == {"ok": True}
+
+
+def test_state_for_a_command_carries_its_id():
+    plugin = Plugin()
+    client = MagicMock()
+    plugin._client = client
+    cmd = {"on": True, "_hc": {"command_id": "c-1"}}
+    plugin.publish_state_partial_for_command("light.01", {"on": True}, cmd)
+    sent = json.loads(client.publish.call_args_list[0][0][1])
+    assert sent["on"] is True
+    assert sent["_hc"]["command_id"] == "c-1"
