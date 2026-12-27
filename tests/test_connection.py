@@ -437,3 +437,14 @@ def test_state_for_a_command_carries_its_id():
     sent = json.loads(client.publish.call_args_list[0][0][1])
     assert sent["on"] is True
     assert sent["_hc"]["command_id"] == "c-1"
+
+
+def test_a_command_is_given_without_homecores_own_keys() -> None:
+    from homecore_plugin_sdk import COMMAND_METADATA_KEYS, command_fields
+
+    cmd = {"on": True, "brightness_pct": 40, "_hc": {"command_id": "c-1"}, "correlation_id": "r-1"}
+    assert command_fields(cmd) == {"on": True, "brightness_pct": 40}
+    assert "_hc" in cmd
+    assert command_fields(None) == {}
+    assert command_fields([1]) == {}
+    assert COMMAND_METADATA_KEYS == ("_hc", "correlation_id")

@@ -89,6 +89,8 @@ __all__ = [
     "MqttLogHandler",
     "removal_patch",
     "command_id",
+    "command_fields",
+    "COMMAND_METADATA_KEYS",
     # Notices
     "PluginNotice",
     "PluginNotices",
@@ -184,6 +186,26 @@ def command_id(command: Any) -> str | None:
         return None
     value = hc.get("command_id")
     return value if isinstance(value, str) else None
+
+
+#: The keys homeCore adds to every command for its own bookkeeping: ``_hc``
+#: (who sent it, and the command's id) and ``correlation_id``. They are not
+#: device attributes.
+COMMAND_METADATA_KEYS: tuple[str, ...] = ("_hc", "correlation_id")
+
+
+def command_fields(command: Any) -> dict[str, Any]:
+    """What a command asks of the device: the payload without homeCore's own
+    keys (:data:`COMMAND_METADATA_KEYS`).
+
+    Use this, not the raw payload, when looking for keys the device cannot
+    take or when passing a command on to a device; otherwise the plugin
+    complains about every command. Read :func:`command_id` from the raw
+    payload first. A new dict; empty for anything that is not a dict.
+    """
+    if not isinstance(command, dict):
+        return {}
+    return {k: v for k, v in command.items() if k not in COMMAND_METADATA_KEYS}
 
 
 # For methods whose ``command_id`` parameter hides the function.
