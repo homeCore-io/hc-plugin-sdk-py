@@ -6,35 +6,13 @@ Write a [homeCore](https://github.com/homeCore-io/homeCore) plugin in Python.
 
 Subclass `PluginBase`, say what your devices are, handle commands. The SDK
 covers the MQTT connection, registration, the management protocol, notices,
-alerts, and capability actions.
+alerts, capability actions and the plugin's own screens.
 
-## Installing
-
-Requires Python 3.11+.
-
-### Working inside the homeCore workspace
-
-This is the normal case today. If you cloned the whole workspace — `core/`,
-`plugins/`, `sdks/` side by side — install from the checkout. Your plugin then
-picks up SDK edits with no commit, tag, or reinstall in between, which is what
-you want while developing the two together.
-
-```bash
-# from your plugin's directory, e.g. plugins/hc-mything/
-pip install -e ../../sdks/hc-plugin-sdk-py
-```
-
-`-e` is the point: it installs a link to the checkout rather than a copy, so an
-edit in `sdks/hc-plugin-sdk-py` is live in your plugin immediately.
-
-### From a release
-
-Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
-to a known release the same way the Rust SDK's git dependency does:
-
-```bash
-pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.6
-```
+A Python plugin runs in a homeCore
+[plugin runtime](https://homecore.io/docs/plugins/runtimes) and is released
+from [hc-plugins-py](https://github.com/homeCore-io/hc-plugins-py), where
+hc-esphome is a full example. The guide for plugin authors is at
+https://homecore.io/docs/plugins/developing-plugins
 
 ## Your first plugin
 
@@ -83,6 +61,34 @@ Constructor arguments and the `HC_BROKER_HOST` / `HC_BROKER_PORT` /
 `HC_PLUGIN_PASSWORD` environment variables are for running a plugin by hand
 without a config file. They don't read `plugin_id` or the minted password, so
 a plugin built that way can't log in to homeCore's broker.
+
+## Installing
+
+Requires Python 3.11+.
+
+### Working inside the homeCore workspace
+
+If you cloned the whole workspace (`core/`, `plugins/`, `sdks/` side by
+side, with `hc-scripts/workspace-clone.sh`), install from the checkout. Your
+plugin then picks up SDK edits with no commit, tag or reinstall in between,
+which is what you want while developing the two together.
+
+```bash
+# from your plugin's directory, e.g. plugins-py/plugins/hc-mything/
+pip install -e ../../../sdks/hc-plugin-sdk-py
+```
+
+`-e` is the point: it installs a link to the checkout rather than a copy, so an
+edit in `sdks/hc-plugin-sdk-py` is live in your plugin immediately.
+
+### From a release
+
+Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
+to a known release the same way the Rust SDK's git dependency does:
+
+```bash
+pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.18
+```
 
 ## How a plugin fits into homeCore
 
@@ -278,10 +284,13 @@ command away (a full queue, a device that isn't ready). The SDK counts one
 itself when `on_command` raises; it logs the exception and keeps running.
 
 **Command results.** Once you have acted on a command, you can say how it
-went. homeCore matches the result to the latest unconfirmed command to that
-device: `ok=False` marks the command failed and shows your message to the
-operator, `ok=True` confirms it even when no state changed. It is optional;
-a state update after the command confirms it too.
+went: `ok=False` marks the command failed and shows your message to the
+operator, `ok=True` confirms it even when no state changed. Pass the command
+you are answering (`command=payload`, or `command_id=` if you read it with
+`command_id(payload)` before queuing the work) and homeCore settles exactly
+that command. Without it, homeCore settles the oldest command to the device
+it still waits on, which a late answer can get wrong. A result is optional; a
+state update after the command confirms it too.
 
 ```python
 def on_command(self, device_id, payload):
@@ -289,13 +298,22 @@ def on_command(self, device_id, payload):
         self.hub.send(device_id, payload)
     except HubUnreachable:
         self.publish_command_result(device_id, False, code="unreachable",
-                                    message="The hub did not answer.")
+                                    message="The hub did not answer.",
+                                    command=payload)
         return
-    self.publish_command_result(device_id, True)
+    self.publish_command_result(device_id, True, command=payload)
 ```
 
 It goes to the device's `cmd/result` topic as
-`{"ok": bool, "code"?: str, "message"?: str}`, QoS 1, not retained.
+`{"ok": bool, "code"?: str, "message"?: str, "command_id"?: str}`, QoS 1,
+not retained.
+
+**homeCore's own keys.** Every command carries two keys homeCore adds for its
+own bookkeeping: `_hc` (who sent it, and the command's id) and
+`correlation_id`. They are not device settings. `command_fields(payload)`
+gives the command without them (the list is `COMMAND_METADATA_KEYS`). Use it
+before passing a command on to a device, or before reporting keys the device
+does not take; otherwise the plugin complains about every command.
 
 ## Alerts — what needs attention about a device
 
@@ -677,12 +695,13 @@ Almost everything the Rust SDK does is here: registration, state, availability, 
 management protocol, log forwarding, notices, alerts, capability actions including
 streaming, cross-device state subscription, and the plugin's own screens.
 
-One thing is Rust-only so far: **files sent to an action** (`POST
+One thing is in the Rust and Node.js SDKs only so far: **files sent to an action** (`POST
 /plugins/{id}/upload/{action}`, which the Rust SDK receives as `upload_chunk`
 pieces and hands the action as `file_path`).
 
-The whole process of building a plugin — screens and cards included — is in
-the homeCore repository's `docs/plugin-development.md`.
+The whole process of building a plugin, screens and cards included, is in
+the homeCore repository's `docs/plugin-development.md` and on the docs site:
+https://homecore.io/docs/plugins/developing-plugins
 
 ## Development
 
