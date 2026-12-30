@@ -4,15 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name        = "homecore-plugin-sdk"
-version     = "0.5.18"
+version     = "0.5.19"
 description = "Python SDK for homeCore device plugins"
 readme      = "README.md"
 requires-python = ">=3.11"
 license     = { text = "MIT OR Apache-2.0" }
 
 dependencies = [
-    # >=2.0 for CallbackAPIVersion.VERSION2, which the client is built with.
-    "paho-mqtt>=2.0",
+    # >=2.2.0 for Client.drop_out_messages, which is how messages a failed
+    # connection left unsent are sent again first and within bounds (2.1.0 has
+    # no such method). 2.0 brought CallbackAPIVersion.VERSION2, also needed.
+    "paho-mqtt>=2.2.0",
     "jsonschema>=4.0",
 ]
 

@@ -87,7 +87,7 @@ Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
 to a known release the same way the Rust SDK's git dependency does:
 
 ```bash
-pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.18
+pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.19
 ```
 
 ## How a plugin fits into homeCore
@@ -314,6 +314,30 @@ own bookkeeping: `_hc` (who sent it, and the command's id) and
 gives the command without them (the list is `COMMAND_METADATA_KEYS`). Use it
 before passing a command on to a device, or before reporting keys the device
 does not take; otherwise the plugin complains about every command.
+
+**When the connection fails.** The plugin leaves the broker a Last Will: if
+its connection ends without a goodbye, the broker publishes `offline`
+(retained) on `homecore/plugins/{plugin_id}/status`, the same message `stop()`
+sends. Messages the failed connection took with it are sent on the next one,
+oldest first and before anything newer; a retained topic and the heartbeat keep
+only their latest. A message that three connections in a row failed with is
+dropped, and no more than 1024 are held; both are logged. Forwarded log lines
+(QoS 0) are not held. A publish made while a connection is still being made
+waits until those messages have gone. With management on, a heartbeat goes out
+as soon as the plugin is connected again, whether or not `on_connect` calls
+`enable_management` a second time. This needs paho-mqtt 2.2.0 or newer, which
+the package requires.
+
+**An exception in `on_connect`** is logged as an error, with its traceback,
+and the plugin keeps its connection and goes on; what the hook had not yet
+done is missing until the next connection.
+
+**Messages have a size limit.** homeCore's broker hangs up on a packet over
+256 KiB (`MAX_PUBLISH_BYTES`), so the SDK refuses one before sending it: the
+publish call logs it and raises `MessageTooLargeError` (a `ValueError`). What
+the SDK sends for you gets smaller instead of failing: a heartbeat goes out
+without its notices, an action's answer becomes an error answer, a forwarded
+log line is cut, and capabilities that do not fit are not sent.
 
 ## Alerts — what needs attention about a device
 
@@ -644,6 +668,34 @@ def on_set_config(self, config):
         f.write(to_toml(config))
     return True          # False → the SDK answers with an error
 ```
+
+## Saving to your own config file
+
+homeCore saves your config file too, when someone changes a setting. If your
+plugin also saves there (a setpoint, a token), two writers that each read the
+file, change it and write it whole lose one of the changes. Hold the lock both
+sides use from your read to your write:
+
+```python
+from homecore_plugin_sdk import config_file
+
+with config_file.lock(path):
+    text = open(path).read()
+    config_file.write(path, change(text))
+```
+
+`lock` waits up to two seconds for the other side. It never fails: if the
+lock can't be had (a stuck writer, a folder that can't be written) it logs a
+warning and the edit goes ahead without it; `held` says which. `write` puts
+the text in a file beside the config and moves it into place, so nobody reads
+half a file; an existing file keeps its permissions and a new one is the
+owner's only. Work that could hold the lock for seconds calls `refresh()` at
+least every 5 s.
+
+The lock is a file, `.<config file name>.lock` beside the config, that
+homeCore and every SDK create and delete by the same rules: the homeCore
+repository's `docs/plugin-development.md`, §6. The SDK's own save of the
+config (the raw editor above) takes it too.
 
 ## Device persistence
 
