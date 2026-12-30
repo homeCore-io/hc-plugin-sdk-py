@@ -83,6 +83,9 @@ from . import supervised as supervised
 from .ui import PluginUi, UiError, UiSlot
 from .streaming import StreamContext, StreamTerminated
 from .subscriptions import SubscriptionAnswers
+from . import limits as limits
+from .limits import MAX_PUBLISH_BYTES, MessageTooLargeError
+from .unsent import Unsent
 
 __all__ = [
     "PluginBase",
@@ -121,6 +124,9 @@ __all__ = [
     "ReconcileReport",
     # Connection health
     "DuplicatePluginError",
+    # Message size
+    "MAX_PUBLISH_BYTES",
+    "MessageTooLargeError",
     "INSTANCE_ID",
     "instance_id",
     # Device ids and their topics
@@ -158,6 +164,13 @@ _REFUSED_RECONNECT_DELAY = (
 
 #: The most of an exception's message a management error reply carries.
 _MAX_ERROR_DETAIL = 500
+
+#: How much of a forwarded log line's message is kept when the whole line is
+#: too large to send.
+_CUT_LOG_MESSAGE_CHARS = 4000
+
+#: paho's answer to a publish it did not take (MQTT_ERR_QUEUE_SIZE).
+_PAHO_QUEUE_FULL = 15
 
 
 def removal_patch(*names: str) -> dict:
@@ -355,6 +368,15 @@ class PluginBase(ABC):
         # sent on every heartbeat. See set_diagnostic.
         self._diagnostics: dict[str, Any] = {}
         self._diagnostics_lock = threading.Lock()
+        # Held while a message is handed to paho, so that on a new connection
+        # what the last one failed with goes out before anything newer.
+        self._publish_lock = threading.RLock()
+        self._unsent = Unsent(
+            lambda: self.PLUGIN_ID,
+            lambda: {f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"},
+        )
+        # Whether the last heartbeat was too large to carry its notices.
+        self._heartbeat_too_large = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -700,6 +722,9 @@ class PluginBase(ABC):
 
     def _publish_alerts(self, topic: str, alerts: list[PluginAlert]) -> None:
         payload = json.dumps([a.to_dict() for a in alerts])
+        # Before the list is held: one too large to send must not be tried
+        # again on every connect.
+        limits.check_fits(topic, payload)
         with self._alerts_lock:
             if alerts:
                 self._alerts[topic] = payload
@@ -713,7 +738,12 @@ class PluginBase(ABC):
         with self._alerts_lock:
             held = list(self._alerts.items())
         for topic, payload in held:
-            self._publish(topic, payload, qos=1, retain=True)
+            try:
+                self._publish(topic, payload, qos=1, retain=True)
+            except MessageTooLargeError:
+                # Said by _publish, with the topic and the sizes. Cannot
+                # happen for a list set_alerts accepted; the connect goes on.
+                continue
 
     def publish_plugin_status(self, status: str) -> None:
         """Publish plugin status to ``homecore/plugins/{plugin_id}/status`` (retained).
@@ -1135,12 +1165,52 @@ class PluginBase(ABC):
         diagnostics = self.diagnostics
         if diagnostics:
             hb["diagnostics"] = diagnostics
-        self._publish(
-            f"homecore/plugins/{self.PLUGIN_ID}/heartbeat",
-            json.dumps(hb),
-            qos=1,
-            retain=False,
-        )
+        topic = f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"
+        payload = json.dumps(hb)
+        if not self._heartbeat_fits(topic, payload):
+            # Without its notices, so homeCore still hears the plugin is
+            # alive: no heartbeat at all reads as a dead plugin.
+            hb["notices"] = []
+            payload = json.dumps(hb)
+        try:
+            self._publish(topic, payload, qos=1, retain=False)
+        except MessageTooLargeError:
+            # Said by _publish. Only the diagnostics can make a heartbeat
+            # without notices this large; this runs on the heartbeat thread
+            # and from notices.raise_, neither of which may fail on it.
+            logger.error(
+                "Plugin %s's heartbeat is too large even without its notices, so it was "
+                "not sent; homeCore counts the plugin stopped if they keep failing. Its "
+                "diagnostics (set_diagnostic) are what make it this large; set less",
+                self.PLUGIN_ID,
+            )
+
+    def _heartbeat_fits(self, topic: str, payload: str) -> bool:
+        """Whether a heartbeat fits in a message. It carries every notice the
+        plugin has raised, so enough long ones make it too large. Said once
+        when it stops fitting and once when it fits again, not at every
+        beat."""
+        size = limits.wire_size(topic, payload)
+        fits = size <= MAX_PUBLISH_BYTES
+        if not fits and not self._heartbeat_too_large:
+            logger.error(
+                "Not sending a heartbeat of %d bytes on %s: homeCore's broker accepts at "
+                "most %d, and a larger one would cost the connection. The plugin's notices "
+                "are what make it this large; heartbeats go out without them, so homeCore "
+                "shows none of this plugin's notices, until they fit again",
+                size,
+                topic,
+                MAX_PUBLISH_BYTES,
+            )
+        elif fits and self._heartbeat_too_large:
+            logger.info(
+                "Heartbeats on %s fit in a message again (%d bytes) and carry the "
+                "plugin's notices as before",
+                topic,
+                size,
+            )
+        self._heartbeat_too_large = not fits
+        return fits
 
     def _publish_capabilities(self) -> None:
         """Publish the action manifest, retained.
@@ -1158,12 +1228,20 @@ class PluginBase(ABC):
         manifest = caps.to_dict()
         if self._ui is not None:
             manifest["ui"] = self._ui.to_dict()
-        self._publish(
-            f"homecore/plugins/{self.PLUGIN_ID}/capabilities",
-            json.dumps(manifest),
-            qos=1,
-            retain=True,
-        )
+        topic = f"homecore/plugins/{self.PLUGIN_ID}/capabilities"
+        try:
+            self._publish(topic, json.dumps(manifest), qos=1, retain=True)
+        except MessageTooLargeError:
+            # Sending it would cost the connection, on every connect. This
+            # runs as the plugin connects, which must go on without it.
+            logger.error(
+                "Plugin %s's capabilities (its actions, settings and screens) are too "
+                "large to send on %s, so homeCore keeps the ones it had, if any, and "
+                "shows none of the changes. Declare less in the manifest; it is tried "
+                "again on the next connect",
+                self.PLUGIN_ID,
+                topic,
+            )
 
     @property
     def api_access(self) -> ApiAccess | None:
@@ -1463,9 +1541,22 @@ class PluginBase(ABC):
 
         if self.password:
             client.username_pw_set(self.PLUGIN_ID, self.password)
+        # What the broker says for this plugin when its connection ends
+        # without a goodbye: the same retained "offline" on its status topic
+        # that stop() publishes. Without it, a plugin that was killed, crashed
+        # or lost its network read as running, its devices online, until its
+        # heartbeats were missed. The next heartbeat after it reconnects says
+        # it is back.
+        client.will_set(
+            f"homecore/plugins/{self.PLUGIN_ID}/status", "offline", qos=1, retain=True
+        )
 
         def _on_connect(c, userdata, flags, reason_code, properties):
             if reason_code == 0:
+                # First, before anything is published on this connection:
+                # what the last one failed with, oldest first.
+                with self._publish_lock:
+                    self._unsent.connected(c)
                 logger.info(
                     "Plugin %s connected to homeCore's broker at %s:%s; subscribing to "
                     "its topics again and republishing its alerts and capabilities",
@@ -1524,6 +1615,9 @@ class PluginBase(ABC):
         def _on_subscribe(c, userdata, mid, reason_codes, properties):
             self._subscriptions.answered(mid, reason_codes)
 
+        def _on_publish(c, userdata, mid, reason_code, properties):
+            self._unsent.acknowledged(mid)
+
         def _on_socket_open(c, userdata, sock):
             # A new socket, so a new connection: answers still owed on the
             # last one will not come.
@@ -1558,6 +1652,7 @@ class PluginBase(ABC):
         client.on_message = _on_message
         client.on_disconnect = _on_disconnect
         client.on_subscribe = _on_subscribe
+        client.on_publish = _on_publish
         client.on_socket_open = _on_socket_open
 
         # SIGTERM is how homeCore and a plugin runtime stop a plugin. Python's
@@ -1685,7 +1780,19 @@ class PluginBase(ABC):
         ):
             self._handle_manage_cmd(msg)
 
-    def _publish(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> None:
+    def _publish(
+        self,
+        topic: str,
+        payload: str,
+        qos: int = 0,
+        retain: bool = False,
+        *,
+        quiet: bool = False,
+    ) -> None:
+        """Hand one message to the MQTT client. Raises
+        :class:`MessageTooLargeError` for one the broker would not accept.
+        *quiet* is for the forwarded log lines: logging about one from here
+        would forward that line too, without end."""
         if self._client is None:
             logger.warning(
                 "Plugin %s did not publish on %s: it is not connected yet (publish called "
@@ -1694,8 +1801,23 @@ class PluginBase(ABC):
                 topic,
             )
             return
-        logger.debug("publish topic=%s retain=%s", topic, retain)
-        self._client.publish(topic, payload, qos=qos, retain=retain)
+        # Refused (logged, and raised to the caller) when it is larger than
+        # homeCore's broker accepts.
+        limits.check_fits(topic, payload)
+        if not quiet:
+            logger.debug("publish topic=%s retain=%s", topic, retain)
+        with self._publish_lock:
+            info = self._client.publish(topic, payload, qos=qos, retain=retain)
+            if qos > 0:
+                self._unsent.published(self._client)
+        if not quiet and getattr(info, "rc", 0) == _PAHO_QUEUE_FULL:
+            logger.error(
+                "Plugin %s's message on %s was not taken by the MQTT client: its queue of "
+                "messages waiting for the broker is full. The message is lost; the plugin "
+                "is publishing faster than the broker answers, or has no connection",
+                self.PLUGIN_ID,
+                topic,
+            )
 
     def _with_state_change_metadata(self, payload: dict, change: dict | None) -> dict:
         if not change or not isinstance(payload, dict):
@@ -2073,11 +2195,36 @@ class PluginBase(ABC):
             body["status"] = status
             if extra:
                 body.update(extra)
-        self._publish(
-            f"homecore/plugins/{self.PLUGIN_ID}/manage/response",
-            json.dumps(body),
-            qos=1,
-        )
+        topic = f"homecore/plugins/{self.PLUGIN_ID}/manage/response"
+        payload = json.dumps(body)
+        if not limits.fits(topic, payload):
+            # Whoever asked gets an error instead of waiting out a timeout
+            # for an answer that cannot be sent.
+            size = limits.wire_size(topic, payload)
+            logger.error(
+                "Plugin %s's answer to the management request %s is %d bytes, more than "
+                "homeCore's broker accepts (%d), so it was not sent; whoever asked gets "
+                "an error instead. The plugin must answer with less",
+                self.PLUGIN_ID,
+                request_id,
+                size,
+                MAX_PUBLISH_BYTES,
+            )
+            payload = json.dumps(
+                {
+                    "request_id": request_id,
+                    "status": "error",
+                    "error": f"the plugin's answer is {size} bytes, more than homeCore's "
+                    f"broker accepts ({MAX_PUBLISH_BYTES}); it was not sent",
+                }
+            )
+        try:
+            self._publish(topic, payload, qos=1)
+        except MessageTooLargeError:
+            # Said by _publish: the error answer itself does not fit (a
+            # request id of that size). Nothing is sent; this runs inside
+            # the MQTT loop, which must go on.
+            pass
 
     def _track_device(self, device_id: str) -> None:
         """Record a device as ours and subscribe to its command topic.
@@ -2145,6 +2292,20 @@ class MqttLogHandler(logging.Handler):
                 "fields": None,
             }
             topic = f"homecore/plugins/{self._plugin.PLUGIN_ID}/logs"
-            self._plugin._publish(topic, json.dumps(log_line), qos=0, retain=False)
+            payload = json.dumps(log_line)
+            if not limits.fits(topic, payload):
+                # A line too large for homeCore's broker (a plugin logging a
+                # whole response body) is cut: the start of its message and a
+                # note of how large it was. Nothing is logged about it from
+                # here, because this runs inside the logger; the note in the
+                # line is the record.
+                size = limits.wire_size(topic, payload)
+                log_line["message"] = (
+                    f"{log_line['message'][:_CUT_LOG_MESSAGE_CHARS]}… (cut: this log line "
+                    f"was {size} bytes, more than the {MAX_PUBLISH_BYTES} homeCore's "
+                    "broker accepts; the plugin's own log has all of it)"
+                )
+                payload = json.dumps(log_line)
+            self._plugin._publish(topic, payload, qos=0, retain=False, quiet=True)
         except Exception:
             self.handleError(record)

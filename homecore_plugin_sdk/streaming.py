@@ -50,7 +50,13 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from . import limits
+
 logger = logging.getLogger(__name__)
+
+#: How much of a stream's final error message is kept when the whole of it is
+#: too large to send.
+_CUT_MESSAGE_CHARS = 2000
 
 
 
@@ -212,13 +218,19 @@ class StreamContext:
                 f"stream {self.request_id} already terminated; "
                 f"cannot emit {ev.get('stage')!r}"
             )
-        if terminal:
-            self._terminal.set()
         ev["request_id"] = self.request_id
         ev["ts"] = self._next_ts()
+        payload = json.dumps(ev)
+        # An event too large for the broker is refused here (logged, with the
+        # topic and sizes, and raised to the handler), before it can count as
+        # the stream's end: a `complete` that was never sent must not stop
+        # the error that follows it from being sent.
+        limits.check_fits(self.topic, payload)
+        if terminal:
+            self._terminal.set()
         # Retained, so a UI that subscribes mid-action still sees the latest
         # frame rather than an empty screen until the next one.
-        self._plugin._publish(self.topic, json.dumps(ev), qos=1, retain=True)
+        self._plugin._publish(self.topic, payload, qos=1, retain=True)
 
     def _next_ts(self) -> str:
         """Now, but always later than this stream's previous event.
@@ -248,20 +260,27 @@ class StreamContext:
                 if error is not None
                 else "plugin dropped stream without emitting a terminal stage"
             )
-            self._plugin._publish(
-                self.topic,
-                json.dumps(
+
+            def event(text: str) -> str:
+                return json.dumps(
                     {
                         "stage": "error",
                         "request_id": self.request_id,
                         "ts": self._next_ts(),
-                        "message": message,
+                        "message": text,
                         "data": {"reason": "plugin_dropped_stream"},
                     }
-                ),
-                qos=1,
-                retain=True,
-            )
+                )
+
+            payload = event(message)
+            if not limits.fits(self.topic, payload):
+                # The handler's error is too long to send whole; the stream
+                # still has to end, so its start goes.
+                payload = event(
+                    f"{message[:_CUT_MESSAGE_CHARS]}… (cut: the whole message was "
+                    f"{len(message)} characters, more than homeCore's broker accepts)"
+                )
+            self._plugin._publish(self.topic, payload, qos=1, retain=True)
         # An empty retained payload deletes the retained frame, so a subscriber
         # arriving later does not replay a stale terminal as if it were live.
         self._plugin._publish(self.topic, "", qos=1, retain=True)

@@ -315,6 +315,22 @@ gives the command without them (the list is `COMMAND_METADATA_KEYS`). Use it
 before passing a command on to a device, or before reporting keys the device
 does not take; otherwise the plugin complains about every command.
 
+**When the connection fails.** The plugin leaves the broker a Last Will: if
+its connection ends without a goodbye, the broker publishes `offline`
+(retained) on `homecore/plugins/{plugin_id}/status`, the same message `stop()`
+sends. Messages the failed connection took with it are sent on the next one,
+oldest first and before anything newer; a retained topic and the heartbeat keep
+only their latest. A message that three connections in a row failed with is
+dropped, and no more than 1024 are held; both are logged. Forwarded log lines
+(QoS 0) are not held.
+
+**Messages have a size limit.** homeCore's broker hangs up on a packet over
+256 KiB (`MAX_PUBLISH_BYTES`), so the SDK refuses one before sending it: the
+publish call logs it and raises `MessageTooLargeError` (a `ValueError`). What
+the SDK sends for you gets smaller instead of failing: a heartbeat goes out
+without its notices, an action's answer becomes an error answer, a forwarded
+log line is cut, and capabilities that do not fit are not sent.
+
 ## Alerts — what needs attention about a device
 
 Notices are about the plugin; **alerts** are about its devices, and live in
