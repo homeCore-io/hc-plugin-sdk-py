@@ -669,6 +669,34 @@ def on_set_config(self, config):
     return True          # False → the SDK answers with an error
 ```
 
+## Saving to your own config file
+
+homeCore saves your config file too, when someone changes a setting. If your
+plugin also saves there (a setpoint, a token), two writers that each read the
+file, change it and write it whole lose one of the changes. Hold the lock both
+sides use from your read to your write:
+
+```python
+from homecore_plugin_sdk import config_file
+
+with config_file.lock(path):
+    text = open(path).read()
+    config_file.write(path, change(text))
+```
+
+`lock` waits up to two seconds for the other side. It never fails: if the
+lock can't be had (a stuck writer, a folder that can't be written) it logs a
+warning and the edit goes ahead without it; `held` says which. `write` puts
+the text in a file beside the config and moves it into place, so nobody reads
+half a file; an existing file keeps its permissions and a new one is the
+owner's only. Work that could hold the lock for seconds calls `refresh()` at
+least every 5 s.
+
+The lock is a file, `.<config file name>.lock` beside the config, that
+homeCore and every SDK create and delete by the same rules: the homeCore
+repository's `docs/plugin-development.md`, §6. The SDK's own save of the
+config (the raw editor above) takes it too.
+
 ## Device persistence
 
 When a device disappears from your upstream — a bulb deleted from the bridge, a

@@ -766,6 +766,24 @@ class TestRemoteConfig(unittest.TestCase):
         with open(self.tmp.name) as f:
             self.assertEqual(f.read(), "[demo]\nvalue = 99\n")
 
+    def test_set_config_moves_the_file_into_place_under_the_lock(self):
+        """The text was written straight over the file, with nothing to keep
+        it apart from homeCore's own edit of the same file: a reader could
+        see half of it, and one of two changes could be lost. It takes the
+        lock both sides use (and lets it go), and the file is a new one moved
+        into place."""
+        from homecore_plugin_sdk import config_file
+        before = os.stat(self.tmp.name).st_ino
+        taken = []
+        real = config_file.lock
+        with patch.object(config_file, "lock", lambda p: taken.append(p) or real(p)):
+            plugin, mock = self._plugin(self.tmp.name)
+            plugin._on_message_handler(_manage_msg("set_config", config="[demo]\nvalue = 99\n"))
+        self.assertEqual(self._responses(mock)[-1]["status"], "ok")
+        self.assertEqual(taken, [self.tmp.name])
+        self.assertNotEqual(os.stat(self.tmp.name).st_ino, before)
+        self.assertFalse(os.path.exists(config_file.lock_path(self.tmp.name)))
+
     def test_set_config_unwraps_the_raw_form_core_sends(self):
         """Core forwards the request body when it has no top-level `config`
         key, so the raw editor arrives as {"raw": "<text>"}."""

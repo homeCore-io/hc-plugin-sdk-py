@@ -62,6 +62,7 @@ from .alerts import (
     PluginAlertKind,
 )
 from .capabilities import Action, Capabilities, Concurrency, ItemOp, RequiresRole
+from . import config_file as config_file
 from . import connection as connection
 from .connection import INSTANCE_ID, ConnectionHealth, DuplicatePluginError, instance_id
 from .device_id import (
@@ -122,6 +123,8 @@ __all__ = [
     "ApiAccess",
     # Device persistence
     "ReconcileReport",
+    # The lock and write for the plugin's own config file
+    "config_file",
     # Connection health
     "DuplicatePluginError",
     # Message size
@@ -2065,9 +2068,13 @@ class PluginBase(ABC):
                 )
             return
 
+        # With the lock homeCore takes for its own edits of this file, and
+        # moved into place whole: written straight over the file, this could
+        # land between homeCore's read and its write and be undone, and a
+        # reader could see half of it.
         try:
-            with open(self._config_path, "w") as f:
-                f.write(config)
+            with config_file.lock(self._config_path):
+                config_file.write(self._config_path, config)
             self._respond(request_id)
         except OSError as exc:
             self._respond(request_id, error=str(exc))
