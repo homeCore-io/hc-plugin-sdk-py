@@ -6,12 +6,13 @@ broker in fake_broker.py: what paho does on a reconnect is the thing under
 test, and a mock of paho would only say what the mock does."""
 import logging
 import threading
+import time
 import types
 
 import pytest
 
 import homecore_plugin_sdk
-from homecore_plugin_sdk import PluginBase
+from homecore_plugin_sdk import MessageTooLargeError, PluginBase
 from homecore_plugin_sdk import unsent as unsent_mod
 from homecore_plugin_sdk.unsent import MAX_HELD, MAX_SENDS, Held, Unsent, keep
 from tests.fake_broker import FakeBroker, Will
@@ -168,6 +169,57 @@ def test_a_paho_that_cannot_give_its_messages_back_is_said_once(caplog):
     assert caplog.text.count("without drop_out_messages") == 1
 
 
+def test_publishes_made_while_connecting_go_after_the_held_ones():
+    unsent = Unsent(lambda: "plugin.t", set)
+    client = StubClient()
+    client.publish("e", "old", qos=1)
+    client.fail_connection()
+    assert not unsent.wait("e", "early", 1, False), "nothing to wait for yet"
+
+    unsent.opening()  # a socket, not yet accepted
+    assert unsent.wait("e", "new1", 1, False)
+    assert unsent.wait(STATE, "new2", 1, True)
+    assert _payloads(client) == ["old"], "kept back, not handed to paho"
+
+    client.up = True
+    unsent.connected(client)
+    assert _payloads(client) == ["old", "new1", "new2"]
+    assert not unsent.wait("e", "later", 1, False), "the connection is up"
+
+
+def test_a_connection_that_fails_before_it_is_accepted_loses_nothing():
+    unsent = Unsent(lambda: "plugin.t", set)
+    client = StubClient()
+    unsent.opening()
+    assert unsent.wait("e", "one", 1, False)
+    unsent.release(client)  # the socket closed with no answer
+    assert _payloads(client) == ["one"], "paho holds it for the next connection"
+    assert not unsent.wait("e", "two", 1, False)
+    unsent.release(client)  # a second time: nothing, and no error
+    assert _payloads(client) == ["one"]
+
+
+def test_what_is_kept_back_while_connecting_is_bounded(caplog):
+    unsent = Unsent(lambda: "plugin.t", set)
+    client = StubClient()
+    unsent.opening()
+    with caplog.at_level(logging.ERROR, logger=unsent_mod.__name__):
+        for n in range(5 * MAX_HELD):
+            assert unsent.wait("e", str(n), 1, False)
+            assert unsent.wait(STATE, str(n), 1, True)
+            assert len(unsent._waiting) <= 2 * MAX_HELD
+    assert "keeping back while its connection" in caplog.text
+    client.up = True
+    unsent.connected(client)
+    pairs = [(m.topic, m.payload.decode()) for m in client.held]
+    assert pairs[-2:] == [("e", str(5 * MAX_HELD - 1)), (STATE, str(5 * MAX_HELD - 1))]
+    assert len(pairs) <= 2 * MAX_HELD
+
+
+def _payloads(client):
+    return [m.payload.decode() for m in client.held]
+
+
 # ── with the real paho ─────────────────────────────────────────────────
 
 
@@ -260,3 +312,130 @@ def test_a_message_the_broker_hangs_up_on_stops_being_sent(running):
 
 def json_fresh(n):
     return '{"fresh": %d}' % n
+
+
+def test_a_publish_made_before_the_broker_accepts_goes_after_the_held_ones(running):
+    """paho writes a publish to a socket the broker has not accepted yet;
+    left to it, this one arrived ahead of what the last connection left."""
+    plugin, broker = running
+    broker.acks = False
+    plugin.publish_event("note", {"n": 1})
+    broker.wait_for(lambda: (EVENT, '{"n": 1}') in broker.messages(1))
+    broker.acks = True
+    broker.accept.clear()
+    broker.hang_up()
+    broker.wait_for(lambda: broker.connections == 2)  # CONNECT read, no answer yet
+    plugin.publish_event("note", {"n": 2})
+    time.sleep(0.2)
+    assert broker.messages(2) == [], "nothing goes out before the login is accepted"
+    broker.accept.set()
+
+    broker.wait_for(lambda: (STATE, '{"fresh": 2}') in broker.messages(2))
+    assert broker.messages(2) == [
+        (EVENT, '{"n": 1}'),
+        (EVENT, '{"n": 2}'),
+        (STATE, '{"fresh": 2}'),
+    ]
+
+
+def test_a_login_never_answered_does_not_lose_what_was_published_meanwhile(running):
+    plugin, broker = running
+    broker.accept.clear()
+    broker.hang_up()
+    broker.wait_for(lambda: broker.connections == 2)
+    plugin.publish_event("note", {"n": 1})
+    broker.hang_up()  # the second connection ends unanswered
+    broker.accept.set()
+    broker.wait_for(lambda: (STATE, '{"fresh": 2}') in broker.messages())
+    last = broker.connections
+    assert broker.messages(last) == [(EVENT, '{"n": 1}'), (STATE, '{"fresh": 2}')]
+
+
+def test_stopping_while_connecting_still_says_goodbye(running):
+    plugin, broker = running
+    broker.accept.clear()
+    broker.hang_up()
+    broker.wait_for(lambda: broker.connections == 2)
+    plugin.stop()
+    status = ("homecore/plugins/plugin.unsent_test/status", "offline")
+    broker.wait_for(lambda: status in broker.messages(2))
+    broker.accept.set()
+
+
+# ── the plugin's own on_connect, and the heartbeat after a reconnect ───
+
+HEARTBEAT = "homecore/plugins/plugin.unsent_test/heartbeat"
+
+
+class Raising(Plugin):
+    def on_connect(self):
+        self.connects_seen += 1
+        self.publish_state("t.1", {"fresh": self.connects_seen})
+        raise MessageTooLargeError("a state too large to send")
+
+
+def test_a_raising_on_connect_is_logged_and_the_plugin_goes_on(monkeypatch, caplog):
+    monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECT_DELAY", (0.05, 0.05))
+    broker = FakeBroker()
+    plugin = Raising(broker.port)
+    thread = threading.Thread(target=plugin.run, daemon=True, name="plugin-under-test")
+    with caplog.at_level(logging.ERROR, logger=homecore_plugin_sdk.__name__):
+        thread.start()
+        try:
+            broker.wait_for(lambda: (STATE, '{"fresh": 1}') in broker.messages())
+            # Still running, on the same connection, and still publishing.
+            plugin.publish_event("note", {"n": 1})
+            broker.wait_for(lambda: (EVENT, '{"n": 1}') in broker.messages(1))
+            assert thread.is_alive() and broker.connections == 1
+            # And the hook runs again on the next connection.
+            broker.hang_up()
+            broker.wait_for(lambda: (STATE, '{"fresh": 2}') in broker.messages(2))
+            assert thread.is_alive()
+        finally:
+            plugin.stop()
+            thread.join(timeout=5)
+            broker.close()
+    assert not thread.is_alive(), "run() did not end after stop()"
+    assert "plugin.unsent_test's own on_connect hook raised" in caplog.text
+    assert "a state too large to send" in caplog.text
+
+
+class ManagedOnce(Plugin):
+    """Turns management on at its first connection only."""
+
+    def on_connect(self):
+        if self.connects_seen == 0:
+            self.enable_management(interval_secs=3600)
+        super().on_connect()
+
+
+class ManagedEveryTime(Plugin):
+    def on_connect(self):
+        self.enable_management(interval_secs=3600)
+        super().on_connect()
+
+
+@pytest.mark.parametrize("kind", [ManagedOnce, ManagedEveryTime])
+def test_a_heartbeat_goes_out_straight_after_a_reconnect_and_only_one(monkeypatch, kind):
+    monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECT_DELAY", (0.05, 0.05))
+    broker = FakeBroker()
+    plugin = kind(broker.port)
+    thread = threading.Thread(target=plugin.run, daemon=True, name="plugin-under-test")
+    thread.start()
+
+    def beats(connection):
+        return [t for t, _ in broker.messages(connection)].count(HEARTBEAT)
+
+    try:
+        broker.wait_for(lambda: beats(1) == 1)
+        broker.hang_up()
+        broker.wait_for(lambda: beats(2) >= 1)
+        # Something after it, so a second heartbeat would have arrived by now.
+        plugin.publish_event("note", {"n": 1})
+        broker.wait_for(lambda: (EVENT, '{"n": 1}') in broker.messages(2))
+        assert beats(2) == 1
+    finally:
+        plugin.stop()
+        thread.join(timeout=5)
+        broker.close()
+    assert not thread.is_alive(), "run() did not end after stop()"

@@ -377,6 +377,10 @@ class PluginBase(ABC):
         )
         # Whether the last heartbeat was too large to carry its notices.
         self._heartbeat_too_large = False
+        # Whether a heartbeat has been made since the broker last accepted a
+        # connection; the connect callback makes one when the plugin's own
+        # on_connect did not.
+        self._beat_since_connect = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -1078,6 +1082,8 @@ class PluginBase(ABC):
         if thread is not None and thread.is_alive():
             self._publish_heartbeat()
             return
+        # The new thread beats at once.
+        self._beat_since_connect = True
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop, daemon=True, name=f"{self.PLUGIN_ID}-heartbeat"
         )
@@ -1140,6 +1146,7 @@ class PluginBase(ABC):
             self._publish_heartbeat()
 
     def _publish_heartbeat(self) -> None:
+        self._beat_since_connect = True
         # Let a quiet spell clear connection_replaced before it is reported.
         self._connection.tick()
         device_count = len(self._devices)
@@ -1331,6 +1338,10 @@ class PluginBase(ABC):
             len(self._devices),
         )
         if self._client is not None:
+            # Stopped while a connection was being made: the goodbyes above
+            # were kept back for it, and go to paho now.
+            with self._publish_lock:
+                self._unsent.release(self._client)
             # Queued after the messages above, so they go out first.
             self._client.disconnect()
 
@@ -1589,7 +1600,29 @@ class PluginBase(ABC):
                 if self._management_enabled:
                     self._subscribe(f"homecore/plugins/{self.PLUGIN_ID}/manage/cmd")
                     self._publish_capabilities()
-                self.on_connect()
+                self._beat_since_connect = False
+                try:
+                    self.on_connect()
+                except Exception:  # noqa: BLE001 - a hook must not end the plugin
+                    # Raised further, it would leave paho's loop and end
+                    # run(): one failed publish (a state too large to send,
+                    # say) would stop the whole plugin.
+                    logger.exception(
+                        "Plugin %s's own on_connect hook raised on its connection to "
+                        "homeCore's broker at %s:%s. The connection is kept and the "
+                        "plugin goes on, but what the hook had not yet done (devices "
+                        "registered, states published) is missing until it runs again "
+                        "on the next connection; fix the hook",
+                        self.PLUGIN_ID,
+                        self.broker_host,
+                        self.broker_port,
+                    )
+                # A heartbeat now, whether or not on_connect called
+                # enable_management again: after a failed connection the
+                # broker said this plugin was offline (its Last Will), and
+                # homeCore should not wait out the interval to hear it is back.
+                if self._management_enabled and not self._beat_since_connect:
+                    self._publish_heartbeat()
             else:
                 wait = self._connection.login_refused(str(reason_code))
                 logger.error(
@@ -1623,9 +1656,18 @@ class PluginBase(ABC):
             # last one will not come.
             self._subscriptions.connection_lost()
             _set_nodelay(sock)
+            # paho writes a publish to any socket it has, accepted by the
+            # broker or not. Keep new ones back until what the last
+            # connection left behind has gone on this one.
+            with self._publish_lock:
+                self._unsent.opening()
 
         def _on_disconnect(c, userdata, flags, reason_code, properties):
             self._subscriptions.connection_lost()
+            # A connection that failed before the broker accepted it: what
+            # was kept back for it goes to paho, which holds it for the next.
+            with self._publish_lock:
+                self._unsent.release(c)
             # A disconnect stop() asked for is not another client taking our
             # place, however soon after connecting it comes.
             if self._connection.disconnected(initiated=self._stopping):
@@ -1807,6 +1849,10 @@ class PluginBase(ABC):
         if not quiet:
             logger.debug("publish topic=%s retain=%s", topic, retain)
         with self._publish_lock:
+            # Kept back while a connection is being made, and sent after
+            # what the last one left behind.
+            if qos > 0 and self._unsent.wait(topic, payload, qos, retain):
+                return
             info = self._client.publish(topic, payload, qos=qos, retain=retain)
             if qos > 0:
                 self._unsent.published(self._client)

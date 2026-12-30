@@ -322,7 +322,15 @@ sends. Messages the failed connection took with it are sent on the next one,
 oldest first and before anything newer; a retained topic and the heartbeat keep
 only their latest. A message that three connections in a row failed with is
 dropped, and no more than 1024 are held; both are logged. Forwarded log lines
-(QoS 0) are not held.
+(QoS 0) are not held. A publish made while a connection is still being made
+waits until those messages have gone. With management on, a heartbeat goes out
+as soon as the plugin is connected again, whether or not `on_connect` calls
+`enable_management` a second time. This needs paho-mqtt 2.2.0 or newer, which
+the package requires.
+
+**An exception in `on_connect`** is logged as an error, with its traceback,
+and the plugin keeps its connection and goes on; what the hook had not yet
+done is missing until the next connection.
 
 **Messages have a size limit.** homeCore's broker hangs up on a packet over
 256 KiB (`MAX_PUBLISH_BYTES`), so the SDK refuses one before sending it: the

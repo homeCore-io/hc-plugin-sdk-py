@@ -4,7 +4,8 @@ tests that need the real paho client rather than a mock of it.
 It accepts every login, answers SUBSCRIBE and PINGREQ, keeps each CONNECT's
 will and every PUBLISH in the order they arrived, and acknowledges QoS 1
 publishes unless told not to (``acks = False``). ``hang_up()`` closes the
-client's connection the way a network failure would."""
+client's connection the way a network failure would, and clearing ``accept``
+leaves a login unanswered until it is set again."""
 from __future__ import annotations
 
 import socket
@@ -45,6 +46,9 @@ class FakeBroker:
         self.acks = True
         #: Close the connection as soon as a publish on this topic arrives.
         self.hang_up_on: str | None = None
+        #: Cleared, a CONNECT is read but not answered until it is set.
+        self.accept = threading.Event()
+        self.accept.set()
         self.connections = 0
         self.wills: list[Will | None] = []
         self.published: list[Published] = []
@@ -97,6 +101,13 @@ class FakeBroker:
                 target=self._serve, args=(conn,), daemon=True, name="fake-broker-conn"
             ).start()
 
+    def _accept_later(self, conn: socket.socket) -> None:
+        self.accept.wait()
+        try:
+            conn.sendall(b"\x20\x02\x00\x00")
+        except OSError:
+            pass  # the client has gone; nothing to answer
+
     def _serve(self, conn: socket.socket) -> None:
         number = 0
         try:
@@ -111,7 +122,14 @@ class FakeBroker:
                         number = self.connections
                         self.wills.append(_will_of(body))
                         self._conn = conn
-                    conn.sendall(b"\x20\x02\x00\x00")
+                    if self.accept.is_set():
+                        conn.sendall(b"\x20\x02\x00\x00")
+                    else:
+                        # Answered later, while this thread goes on reading
+                        # what the client sends in the meantime.
+                        threading.Thread(
+                            target=self._accept_later, args=(conn,), daemon=True
+                        ).start()
                 elif kind == 3:  # PUBLISH
                     qos = (flags >> 1) & 3
                     n = int.from_bytes(body[:2], "big")
