@@ -81,6 +81,7 @@ from .notices import NoticeLevel, PluginNotice, PluginNotices
 from .persistence import DeviceTracker, ReconcileReport, scoped_snapshot_path
 from . import ui as ui
 from . import supervised as supervised
+from . import unbound as unbound
 from .ui import PluginUi, UiError, UiSlot
 from .streaming import StreamContext, StreamTerminated
 from .subscriptions import SubscriptionAnswers
@@ -146,7 +147,7 @@ TIME_ZONE_TOPIC = "homecore/system/tz"
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.19"
+SDK_VERSION = "0.5.20"
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -1546,7 +1547,9 @@ class PluginBase(ABC):
         # port is a protocol mismatch: the broker closes the socket and paho
         # reconnects forever, reporting "Unspecified error". Pass
         # protocol=MQTTv5 and the v5 port together if you want v5.
-        client = mqtt.Client(
+        # Without paho's bind to port 0 before connecting, which a contained
+        # plugin is refused (see unbound.py).
+        client = unbound.client_class(mqtt)(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.PLUGIN_ID,
             protocol=self.protocol or mqtt.MQTTv311,

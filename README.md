@@ -87,7 +87,7 @@ Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
 to a known release the same way the Rust SDK's git dependency does:
 
 ```bash
-pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.19
+pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.20
 ```
 
 ## How a plugin fits into homeCore
@@ -178,6 +178,17 @@ binary  = "/opt/hc-mylight/bin/hc-mylight"
 config  = "config/plugins/plugin.mylight.toml"
 enabled = true
 ```
+
+### Kept to its own folder
+
+A plugin installed from a source other than homeCore's own registry runs
+contained: it reads and writes only its own folder, and it cannot bind a TCP
+port its package did not ask for, port 0 ("any free port") included. The SDK's
+connection to the broker binds nothing (since 0.5.20; before that paho's
+bind to port 0 stopped a contained plugin at its first connect). Your own
+code and the libraries it uses have to do the same: a `bind()` that is refused
+raises `PermissionError: [Errno 13]`. Declare the ports you really listen on
+in `[tool.homecore] listen`.
 
 ## Management: heartbeat, config, actions
 
