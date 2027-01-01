@@ -87,7 +87,7 @@ Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
 to a known release the same way the Rust SDK's git dependency does:
 
 ```bash
-pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.20
+pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.21
 ```
 
 ## How a plugin fits into homeCore
@@ -231,6 +231,19 @@ else:
 **A notice is state, not a log line.** The full set rides on every heartbeat
 and homeCore replaces what it held, so a cleared notice disappears on its own —
 nothing to acknowledge, nothing to expire.
+
+The heartbeat also carries how many devices the plugin has registered. When
+that set changes, a heartbeat goes out 2 s after the last device was registered
+or removed, and no later than 5 s after the first of a burst, so homeCore's
+count does not wait for the next regular heartbeat. Registering a device the
+plugin already has sends nothing extra.
+
+A plugin that is asked to stop sends one last heartbeat with
+`"stopping": true` first, before it marks its devices and itself offline, and
+no heartbeat after it. homeCore then forgets that copy at once: if another
+copy of the plugin is still running, the plugin and its devices stay as they
+are and the "copies are running at once" problem ends right away. A plugin that is killed sends neither; the broker
+says `offline` for it.
 
 The trap is raising once at startup and never looking again. A plugin that
 reports `no_devices_configured` at boot is still showing it after the operator

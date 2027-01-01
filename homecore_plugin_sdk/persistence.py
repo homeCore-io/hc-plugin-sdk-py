@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import threading
+from typing import Callable
 from dataclasses import dataclass, field
 
 from .device_id import split
@@ -87,10 +88,12 @@ def scoped_snapshot_path(path: str, plugin_id: str) -> str:
 class DeviceTracker:
     """The set of devices this plugin has registered, optionally on disk."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_change: Callable[[], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._ids: set[str] = set()
         self._path: str | None = None
+        # Called, outside the lock, after a device joined or left the set.
+        self._on_change = on_change
 
     def enable_persistence(self, path: str) -> None:
         """Load any previous snapshot, then mirror every change to *path*.
@@ -119,7 +122,11 @@ class DeviceTracker:
                         ", ".join(sorted(bad)),
                     )
                 with self._lock:
+                    before = len(self._ids)
                     self._ids.update(i for i in ids if split(i) is not None)
+                    grew = len(self._ids) != before
+                if grew and self._on_change is not None:
+                    self._on_change()
                 logger.debug("loaded %d ids from device snapshot %s", len(ids), path)
             else:
                 logger.warning(
@@ -149,6 +156,8 @@ class DeviceTracker:
             self._ids.add(device_id)
         if changed:
             self._save()
+            if self._on_change is not None:
+                self._on_change()
 
     def discard(self, device_id: str) -> None:
         with self._lock:
@@ -156,6 +165,8 @@ class DeviceTracker:
             self._ids.discard(device_id)
         if changed:
             self._save()
+            if self._on_change is not None:
+                self._on_change()
 
     def snapshot(self) -> set[str]:
         with self._lock:

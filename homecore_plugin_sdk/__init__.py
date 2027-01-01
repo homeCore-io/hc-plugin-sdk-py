@@ -147,7 +147,15 @@ TIME_ZONE_TOPIC = "homecore/system/tz"
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.20"
+SDK_VERSION = "0.5.21"
+
+# After the set of registered devices changes, a heartbeat goes out this long
+# after the last change of a burst, so homeCore's count of the plugin's
+# devices does not wait for the next regular beat; and no later than the
+# second number after the first change, however long the changes keep coming.
+# The same two numbers in the Rust, Node.js and .NET SDKs.
+_DEVICE_CHANGE_QUIET_SECS = 2.0
+_DEVICE_CHANGE_MAX_WAIT_SECS = 5.0
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -331,8 +339,20 @@ class PluginBase(ABC):
         # device_count, decides which command topics we subscribe to, and — once
         # persistence is enabled — survives a restart so reconcile_devices can
         # tell what has since disappeared.
-        self._devices = DeviceTracker()
+        self._devices = DeviceTracker(on_change=self._on_devices_changed)
         self._stopping = False
+        # The heartbeat owed for a burst of device changes: its timer, when
+        # the burst began and when the beat is due (time.monotonic()).
+        # Reentrant, because stop() runs from a signal handler on whatever
+        # the main thread was doing, which may be holding it.
+        self._device_beat_lock = threading.RLock()
+        self._device_beat_timer: threading.Timer | None = None
+        self._device_beat_first: float | None = None
+        self._device_beat_due: float = 0.0
+        # Held while a heartbeat is made and handed over, so that once
+        # stop() has begun the only one that follows is the stopping one.
+        # Reentrant for the same reason as above.
+        self._beat_lock = threading.RLock()
 
         # The alerts last published, by topic, so a reconnect can say them
         # again: core's broker forgets retained messages when it restarts, and
@@ -1149,7 +1169,119 @@ class PluginBase(ABC):
         if self._management_enabled and self._client is not None:
             self._publish_heartbeat()
 
-    def _publish_heartbeat(self) -> None:
+    def _on_devices_changed(self) -> None:
+        """A device joined or left the set: owe homeCore a heartbeat soon.
+
+        The device count rides on the heartbeat, so without this homeCore
+        works from the old count until the next regular beat, up to
+        `interval_secs` later. One beat per burst: 2 s after the last change,
+        5 s after the first at the latest.
+        """
+        # Not before management is on (enable_management beats at once, with
+        # the count as it is then), and not once the plugin is stopping.
+        if not self._management_enabled or self._client is None or self._stopping:
+            return
+        now = time.monotonic()
+        with self._device_beat_lock:
+            if self._device_beat_first is None:
+                self._device_beat_first = now
+            self._device_beat_due = min(
+                now + _DEVICE_CHANGE_QUIET_SECS,
+                self._device_beat_first + _DEVICE_CHANGE_MAX_WAIT_SECS,
+            )
+            # One timer per burst; when it fires early it waits again.
+            if self._device_beat_timer is None:
+                self._arm_device_beat(self._device_beat_due - now)
+
+    def _arm_device_beat(self, delay: float) -> None:
+        """Start the timer for the owed heartbeat. Holds ``_device_beat_lock``."""
+        timer = threading.Timer(max(delay, 0.0), self._device_beat_due_now)
+        # Never the thread that keeps a stopped plugin's process alive.
+        timer.daemon = True
+        timer.name = f"{self.PLUGIN_ID}-device-heartbeat"
+        self._device_beat_timer = timer
+        timer.start()
+
+    def _device_beat_due_now(self) -> None:
+        """The timer fired: send the owed heartbeat, or wait on if more
+        changes came since it was set."""
+        with self._device_beat_lock:
+            self._device_beat_timer = None
+            if self._stopping or self._device_beat_first is None:
+                return
+            remaining = self._device_beat_due - time.monotonic()
+            if remaining > 0:
+                self._arm_device_beat(remaining)
+                return
+            self._device_beat_first = None
+            client = self._client
+            if client is None or not client.is_connected():
+                # The connect callback sends a heartbeat on the next
+                # connection, with the count as it is then.
+                logger.debug(
+                    "Plugin %s's device set changed while it had no connection to "
+                    "homeCore's broker; the heartbeat sent on the next connection "
+                    "carries the new count",
+                    self.PLUGIN_ID,
+                )
+                return
+            # Sent inside the lock, so stop() either waits for it or stops it:
+            # never a heartbeat after the plugin said it is offline.
+            try:
+                self._publish_heartbeat()
+            except Exception:  # noqa: BLE001 - a timer thread has nobody to raise to
+                logger.exception(
+                    "Plugin %s could not send the heartbeat that follows a change to "
+                    "its devices; homeCore keeps the old device count until the next "
+                    "regular heartbeat, in at most %s s",
+                    self.PLUGIN_ID,
+                    self._heartbeat_interval,
+                )
+
+    def _cancel_device_beat(self) -> None:
+        """Drop the owed heartbeat, if any. Called when the plugin stops."""
+        with self._device_beat_lock:
+            timer = self._device_beat_timer
+            self._device_beat_timer = None
+            self._device_beat_first = None
+            if timer is not None:
+                timer.cancel()
+
+    def _publish_stopping_heartbeat(self) -> None:
+        """The last heartbeat, saying this copy is stopping, sent before it
+        marks its devices and itself offline. homeCore forgets the copy at
+        once and, with another copy of the plugin still running, leaves the
+        plugin and its devices as they are.
+        Never raises and never waits: the stop goes on without it."""
+        if not self._management_enabled:
+            return  # no heartbeats from this plugin, so none to end them
+        client = self._client
+        if client is None or not client.is_connected():
+            logger.info(
+                "Plugin %s did not send its last heartbeat, the one that says it is "
+                "stopping: it has no connection to homeCore's broker. It stops anyway",
+                self.PLUGIN_ID,
+            )
+            return
+        try:
+            self._publish_heartbeat(stopping=True)
+        except Exception:  # noqa: BLE001 - stopping must not fail on this
+            logger.exception(
+                "Plugin %s could not send its last heartbeat, the one that says it is "
+                "stopping. It stops anyway; homeCore takes the offline that follows as "
+                "the whole plugin stopping",
+                self.PLUGIN_ID,
+            )
+
+    def _publish_heartbeat(self, stopping: bool = False) -> None:
+        with self._beat_lock:
+            # Once stop() has begun, only the stopping heartbeat goes out: one
+            # after the plugin's goodbye would say it is running again.
+            if self._stopping and not stopping:
+                return
+            self._make_heartbeat(stopping)
+
+    def _make_heartbeat(self, stopping: bool) -> None:
         self._beat_since_connect = True
         # Let a quiet spell clear connection_replaced before it is reported.
         self._connection.tick()
@@ -1176,6 +1308,9 @@ class PluginBase(ABC):
         diagnostics = self.diagnostics
         if diagnostics:
             hb["diagnostics"] = diagnostics
+        # Only in the last heartbeat of a plugin that is stopping.
+        if stopping:
+            hb["stopping"] = True
         topic = f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"
         payload = json.dumps(hb)
         if not self._heartbeat_fits(topic, payload):
@@ -1324,6 +1459,12 @@ class PluginBase(ABC):
             return
         self._stopping = True
         self._heartbeat_stop.set()
+        # Before anything is marked offline: waits for an extra heartbeat
+        # being sent right now, and stops one that is still owed.
+        self._cancel_device_beat()
+        # First of all that is said: homeCore then takes the goodbyes below
+        # as this copy's, not the plugin's, when another copy still runs.
+        self._publish_stopping_heartbeat()
         try:
             self.on_stop()
         except Exception:  # noqa: BLE001 - stopping must not fail on a hook
