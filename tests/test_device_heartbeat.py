@@ -114,7 +114,12 @@ def test_nothing_is_sent_after_stop(plugin):
     _register(plugin, "devbeat.b")
     assert plugin._device_beat_timer is None
     time.sleep(MAX_WAIT + 2 * QUIET)
-    assert _beats(plugin) == []
+    # Only the one that says it is stopping, sent before the offline.
+    assert [b.get("stopping") for b in _beats(plugin)] == [True]
+    topics = [c[0][0] for c in plugin._client.publish.call_args_list]
+    assert topics.index("homecore/plugins/plugin.devbeat/heartbeat") < topics.index(
+        "homecore/plugins/plugin.devbeat/status"
+    )
 
 
 def test_nothing_is_owed_before_management_is_on(plugin):
@@ -137,3 +142,92 @@ def test_a_change_with_no_connection_is_left_to_the_reconnect_heartbeat(plugin):
 def test_the_timer_is_a_daemon_thread(plugin):
     _register(plugin, "devbeat.a")
     assert plugin._device_beat_timer.daemon
+
+
+# ── the stopping heartbeat ─────────────────────────────────────────────
+
+
+def test_a_stopping_plugin_sends_one_last_heartbeat_before_its_offline(plugin):
+    _register(plugin, "devbeat.a")
+    plugin.notices.raise_(sdk.PluginNotice.warning("c", "m"))  # an ordinary beat
+    assert "stopping" not in _beats(plugin)[-1]
+    before = len(_beats(plugin))
+    plugin.stop()
+    sent = [(c[0][0], c[0][1]) for c in plugin._client.publish.call_args_list]
+    topics = [t for t, _ in sent]
+    assert topics[-3:] == [
+        "homecore/devices/devbeat/a/availability",
+        "homecore/plugins/plugin.devbeat/heartbeat",
+        "homecore/plugins/plugin.devbeat/status",
+    ]
+    last = json.loads(sent[-2][1])
+    assert last["stopping"] is True
+    assert last["device_count"] == 1
+    assert last["instance_id"] and last["pid"]
+    assert len(_beats(plugin)) == before + 1
+
+    # Nothing follows it: not a regular beat, not a notice's, not a device's.
+    plugin._publish_heartbeat()
+    plugin.notices.raise_(sdk.PluginNotice.error("d", "m"))
+    _register(plugin, "devbeat.b")
+    time.sleep(MAX_WAIT + 2 * QUIET)
+    assert len(_beats(plugin)) == before + 1
+    plugin.stop()  # a second stop says nothing again
+    assert len(_beats(plugin)) == before + 1
+
+
+def test_a_heartbeat_being_sent_when_stop_begins_goes_out_before_the_stopping_one(plugin):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(topic, *args, **kwargs):
+        if topic.endswith("/heartbeat") and not entered.is_set():
+            entered.set()
+            release.wait(5)
+        return MagicMock()
+
+    plugin._client.publish.side_effect = slow
+    beating = threading.Thread(target=plugin._publish_heartbeat)
+    beating.start()
+    assert entered.wait(5)
+    stopping = threading.Thread(target=plugin.stop)
+    stopping.start()
+    time.sleep(0.1)
+    release.set()
+    beating.join(5)
+    stopping.join(5)
+    beats = _beats(plugin)
+    assert [b.get("stopping", False) for b in beats] == [False, True]
+    topics = [c[0][0] for c in plugin._client.publish.call_args_list]
+    assert topics[-1] == "homecore/plugins/plugin.devbeat/status"
+
+
+def test_without_a_connection_the_stop_goes_on_without_the_stopping_heartbeat(plugin, caplog):
+    plugin._client.is_connected.return_value = False
+    with caplog.at_level("INFO", logger="homecore_plugin_sdk"):
+        plugin.stop()
+    assert _beats(plugin) == []
+    assert "did not send its last heartbeat" in caplog.text
+    topics = [c[0][0] for c in plugin._client.publish.call_args_list]
+    assert topics[-1] == "homecore/plugins/plugin.devbeat/status"
+
+
+def test_a_stopping_heartbeat_that_cannot_be_sent_does_not_stop_the_stop(plugin, caplog):
+    def failing(topic, *args, **kwargs):
+        if topic.endswith("/heartbeat"):
+            raise RuntimeError("no room")
+        return MagicMock()
+
+    plugin._client.publish.side_effect = failing
+    with caplog.at_level("ERROR", logger="homecore_plugin_sdk"):
+        plugin.stop()
+    assert "could not send its last heartbeat" in caplog.text
+    topics = [c[0][0] for c in plugin._client.publish.call_args_list]
+    assert topics[-1] == "homecore/plugins/plugin.devbeat/status"
+
+
+def test_a_plugin_without_management_sends_no_stopping_heartbeat(plugin):
+    plugin._management_enabled = False
+    plugin.stop()
+    assert _beats(plugin) == []
