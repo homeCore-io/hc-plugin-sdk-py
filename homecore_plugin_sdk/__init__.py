@@ -1248,9 +1248,10 @@ class PluginBase(ABC):
                 timer.cancel()
 
     def _publish_stopping_heartbeat(self) -> None:
-        """The last heartbeat, saying this copy is stopping, just before the
-        plugin's ``offline``. homeCore forgets the copy at once and, with
-        another copy of the plugin still running, keeps the plugin active.
+        """The last heartbeat, saying this copy is stopping, sent before it
+        marks its devices and itself offline. homeCore forgets the copy at
+        once and, with another copy of the plugin still running, leaves the
+        plugin and its devices as they are.
         Never raises and never waits: the stop goes on without it."""
         if not self._management_enabled:
             return  # no heartbeats from this plugin, so none to end them
@@ -1461,6 +1462,9 @@ class PluginBase(ABC):
         # Before anything is marked offline: waits for an extra heartbeat
         # being sent right now, and stops one that is still owed.
         self._cancel_device_beat()
+        # First of all that is said: homeCore then takes the goodbyes below
+        # as this copy's, not the plugin's, when another copy still runs.
+        self._publish_stopping_heartbeat()
         try:
             self.on_stop()
         except Exception:  # noqa: BLE001 - stopping must not fail on a hook
@@ -1471,7 +1475,6 @@ class PluginBase(ABC):
             )
         for device_id in sorted(self._devices.snapshot()):
             self.publish_availability(device_id, False)
-        self._publish_stopping_heartbeat()
         self.publish_plugin_status("offline")
         logger.info(
             "Plugin %s stopping as asked: its %d devices and the plugin itself are "

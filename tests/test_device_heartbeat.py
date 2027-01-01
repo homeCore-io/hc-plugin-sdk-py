@@ -156,11 +156,11 @@ def test_a_stopping_plugin_sends_one_last_heartbeat_before_its_offline(plugin):
     sent = [(c[0][0], c[0][1]) for c in plugin._client.publish.call_args_list]
     topics = [t for t, _ in sent]
     assert topics[-3:] == [
-        "homecore/devices/devbeat/a/availability",
         "homecore/plugins/plugin.devbeat/heartbeat",
+        "homecore/devices/devbeat/a/availability",
         "homecore/plugins/plugin.devbeat/status",
     ]
-    last = json.loads(sent[-2][1])
+    last = json.loads(sent[-3][1])
     assert last["stopping"] is True
     assert last["device_count"] == 1
     assert last["instance_id"] and last["pid"]
