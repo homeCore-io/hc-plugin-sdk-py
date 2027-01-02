@@ -275,6 +275,13 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_refresh_instance_id_after_fork)
 
 
+def _log_level(name: str) -> int | None:
+    """A level by its name, in any case: Python's own, and the two more that
+    homeCore's settings offer, ``trace`` (everything) and ``off`` (nothing)."""
+    named = {"TRACE": 5, "OFF": logging.CRITICAL + 1, **logging.getLevelNamesMapping()}
+    return named.get(name.upper())
+
+
 def _u64(v: Any, default: int) -> int:
     """*v* when it is a whole number that is not negative, else *default* —
     what serde_json's ``as_u64`` gives the Rust SDK."""
@@ -393,6 +400,8 @@ class PluginBase(ABC):
         # REST access from core, once it has sent it (see on_api_access).
         self._api_access: ApiAccess | None = None
         self._api_access_ready = threading.Event()
+        # The handler enable_log_forwarding attached.
+        self._log_handler: MqttLogHandler | None = None
         # The house's time zone, from core (homecore/system/tz), once heard.
         self._time_zone: str | None = None
 
@@ -1502,16 +1511,20 @@ class PluginBase(ABC):
         return self._api_access
 
     def enable_log_forwarding(self, min_level: str = "INFO") -> None:
-        """Attach an MQTT log handler to the root logger.
+        """Attach an MQTT log handler to the root logger. Called again (from
+        :meth:`on_connect`, say), it only sets the level.
 
         Log records at or above *min_level* are published to
         ``homecore/plugins/{plugin_id}/logs`` as JSON (QoS 0, not retained).
 
-        :param min_level: Minimum log level name (e.g. ``"DEBUG"``, ``"INFO"``).
+        :param min_level: Minimum log level name (e.g. ``"DEBUG"``, ``"INFO"``), or
+            ``"OFF"`` to forward nothing. An unknown name is ``"INFO"``.
         """
-        handler = MqttLogHandler(self)
-        handler.setLevel(getattr(logging, min_level.upper(), logging.INFO))
-        logging.getLogger().addHandler(handler)
+        if self._log_handler is None:
+            self._log_handler = MqttLogHandler(self)
+        level = _log_level(min_level)
+        self._log_handler.setLevel(logging.INFO if level is None else level)
+        logging.getLogger().addHandler(self._log_handler)
 
     # ------------------------------------------------------------------
     # Subclass hooks
@@ -2374,7 +2387,7 @@ class PluginBase(ABC):
 
         elif action == "set_log_level":
             level_name = payload.get("level", "INFO").upper()
-            level = getattr(logging, level_name, None)
+            level = _log_level(level_name)
             if level is not None:
                 logging.getLogger().setLevel(level)
                 self._publish(

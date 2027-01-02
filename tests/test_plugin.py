@@ -3,6 +3,7 @@
 All tests use unittest.mock to avoid a real MQTT broker.
 """
 import json
+import logging
 import os
 import sys
 import threading
@@ -2169,3 +2170,108 @@ def test_removal_patch_names_the_keys_homecore_removes():
 
     assert removal_patch("temp_c", "temp_f") == {"_hc": {"remove": ["temp_c", "temp_f"]}}
     assert removal_patch() == {"_hc": {"remove": []}}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Several threads at once
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def test_devices_registered_by_several_threads_are_all_in_the_list(tmp_path, caplog):
+    """They wrote one temporary file together, and the one with the older list
+    could move its file last: after a restart a device that had gone was not
+    removed from homeCore."""
+    path = tmp_path / "ids.json"
+    for _ in range(5):
+        path.unlink(missing_ok=True)
+        plugin = _make_plugin()
+        plugin._devices.enable_persistence(str(path))
+
+        def register(k):
+            for n in range(25):
+                plugin._devices.add(f"t.d{k}_{n}")
+
+        threads = [threading.Thread(target=register, args=(k,)) for k in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(json.loads(path.read_text())) == 200
+    assert "Could not save" not in caplog.text
+
+
+def test_a_list_of_devices_that_is_not_text_is_said_not_raised(tmp_path, caplog):
+    path = tmp_path / "ids.json"
+    path.write_bytes(b"\xff\xfe")
+    _make_plugin()._devices.enable_persistence(str(path))
+    assert "Could not read the plugin's list" in caplog.text
+
+
+def test_nothing_is_reported_on_a_stream_after_its_end():
+    """A progress from another thread, past its look at whether the stream had
+    ended, was sent after the topic was cleared and stayed there for good."""
+    plugin = _make_plugin()
+    plugin._client = MagicMock()
+    ctx = StreamContext(plugin, "r1", "scan")
+    looked, ended = threading.Event(), threading.Event()
+    next_ts = ctx._next_ts
+
+    def slow_ts():
+        if threading.current_thread().name == "reporter":
+            looked.set()
+            ended.wait(0.3)
+        return next_ts()
+
+    ctx._next_ts = slow_ts
+    reporter = threading.Thread(target=ctx.progress, kwargs={"percent": 1}, name="reporter")
+    reporter.start()
+    looked.wait(5)
+    ctx.complete()
+    ctx._finalize(None)
+    ended.set()
+    reporter.join()
+    assert plugin._client.publish.call_args_list[-1][0] == (ctx.topic, "")
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Log levels
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def root_logger():
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield root
+    root.handlers[:] = handlers
+    root.setLevel(level)
+
+
+def test_log_forwarding_turned_on_at_every_connect_forwards_each_line_once(root_logger):
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    for _ in range(3):
+        plugin.enable_log_forwarding("warning")
+    logging.getLogger("x").warning("once")
+    assert len([c for c in client.publish.call_args_list if c[0][0].endswith("/logs")]) == 1
+
+
+def test_off_forwards_nothing(root_logger):
+    """"Off" is a choice in the settings; it was read as "info"."""
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    plugin.enable_log_forwarding("off")
+    logging.getLogger("x").critical("not this")
+    assert client.publish.call_args_list == []
+
+
+def test_set_log_level_takes_every_level_homecore_offers(root_logger):
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    plugin._management_enabled = True
+    for level, number in [("trace", 5), ("debug", 10), ("info", 20), ("warn", 30), ("error", 40)]:
+        plugin._on_message_handler(_manage_msg("set_log_level", level=level))
+        assert json.loads(client.publish.call_args[0][1])["status"] == "ok", level
+        assert root_logger.level == number
+    plugin._on_message_handler(_manage_msg("set_log_level", level="loud"))
+    assert json.loads(client.publish.call_args[0][1])["status"] == "error"
