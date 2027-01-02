@@ -371,7 +371,9 @@ class PluginBase(ABC):
         # again: core's broker forgets retained messages when it restarts, and
         # an alert set an hour ago must not vanish because core did.
         self._alerts: dict[str, str] = {}
-        self._alerts_lock = threading.Lock()
+        # Held from changing or reading the list until what it says is with
+        # paho, so that the last message on a topic is always what is held.
+        self._alerts_lock = threading.RLock()
 
         self._capabilities: Capabilities | None = None
         # The plugin's own screens, when it carries them: what the manifest
@@ -398,7 +400,12 @@ class PluginBase(ABC):
         # doesn't ask twice.
         self._state_devices: set[str] = set()
         self._state_asked: set[str] = set()
-        self._state_lock = threading.Lock()
+        # Devices of its own it wants no commands for (`unsubscribe_commands`).
+        self._no_commands: set[str] = set()
+        # Held from changing any of these, or the list of devices, until the
+        # subscription that follows is with paho: a topic dropped while a
+        # reconnect asks for everything again must not be asked for after all.
+        self._follow_lock = threading.RLock()
         self._dropped_commands = 0
         self._dropped_lock = threading.Lock()
         # Free-form, plugin-specific facts for whoever is troubleshooting,
@@ -725,16 +732,25 @@ class PluginBase(ABC):
     def unregister_device(self, device_id: str) -> None:
         """Retire a device from homeCore.
 
-        Clears retained state/availability/schema topics and then publishes a
-        plugin-scoped unregister message so homeCore deletes the stored device.
+        Clears retained alerts/state/availability/schema topics and then
+        publishes a plugin-scoped unregister message so homeCore deletes the
+        stored device.
         """
+        alerts_topic = device_topic(device_id, "alerts")
+        with self._alerts_lock:
+            # Or they would be said again at every connect, of a device that
+            # is gone.
+            self._alerts.pop(alerts_topic, None)
+            self._publish(alerts_topic, "", qos=1, retain=True)
         for kind in ("state", "availability", "schema"):
             self._publish(device_topic(device_id, kind), "", qos=1, retain=True)
         topic = f"homecore/plugins/{self.PLUGIN_ID}/unregister"
         payload = json.dumps({"device_id": device_id})
         self._publish(topic, payload, qos=1)
-        self.unsubscribe_commands(device_id)
-        self._devices.discard(device_id)
+        with self._follow_lock:
+            self._devices.discard(device_id)
+            self._no_commands.discard(device_id)
+            self._unsubscribe(device_topic(device_id, "cmd"))
 
     def publish_availability(self, device_id: str, available: bool) -> None:
         """Publish an availability heartbeat (retained, QoS 1).
@@ -771,20 +787,25 @@ class PluginBase(ABC):
                 self._alerts[topic] = payload
             else:
                 self._alerts.pop(topic, None)
-        self._publish(topic, payload, qos=1, retain=True)
+            self._publish(topic, payload, qos=1, retain=True)
 
     def _republish_alerts(self) -> None:
         """Say the held alerts again: a restarted core's broker has forgotten
-        them."""
+        them. Each is looked at as its turn comes: one cleared since is left
+        alone."""
         with self._alerts_lock:
-            held = list(self._alerts.items())
-        for topic, payload in held:
-            try:
-                self._publish(topic, payload, qos=1, retain=True)
-            except MessageTooLargeError:
-                # Said by _publish, with the topic and the sizes. Cannot
-                # happen for a list set_alerts accepted; the connect goes on.
-                continue
+            topics = list(self._alerts)
+        for topic in topics:
+            with self._alerts_lock:
+                payload = self._alerts.get(topic)
+                if payload is None:
+                    continue
+                try:
+                    self._publish(topic, payload, qos=1, retain=True)
+                except MessageTooLargeError:
+                    # Said by _publish, with the topic and the sizes. Cannot
+                    # happen for a list set_alerts accepted; the connect goes on.
+                    continue
 
     def publish_plugin_status(self, status: str) -> None:
         """Publish plugin status to ``homecore/plugins/{plugin_id}/status`` (retained).
@@ -954,11 +975,13 @@ class PluginBase(ABC):
         self._track_device(device_id)
 
     def unsubscribe_commands(self, device_id: str) -> None:
-        """Stop receiving commands for one device."""
+        """Stop receiving commands for one device, until
+        :meth:`subscribe_commands` or a ``register_device*`` call for it."""
         topic = device_topic(device_id, "cmd")
-        if self._client is not None:
-            self._client.unsubscribe(topic)
-        self._subscriptions.forget(topic)
+        with self._follow_lock:
+            if device_id in self._devices:
+                self._no_commands.add(device_id)
+            self._unsubscribe(topic)
 
     def enable_device_persistence(self, path: str) -> None:
         """Remember across restarts which devices this plugin registered.
@@ -1044,23 +1067,26 @@ class PluginBase(ABC):
         :meth:`run`.
         """
         _require_device_id(device_id)
-        with self._state_lock:
+        with self._follow_lock:
             self._state_devices.add(device_id)
-            if device_id in self._state_asked:
-                return  # already asked for on this connection
-            self._state_asked.add(device_id)
-        self._subscribe(device_topic(device_id, "state"))
-        self._subscribe(device_topic(device_id, "state/partial"))
+            self._ask_for_state(device_id)
 
     def unsubscribe_state(self, device_id: str) -> None:
         topics = [device_topic(device_id, "state"), device_topic(device_id, "state/partial")]
-        with self._state_lock:
+        with self._follow_lock:
             self._state_devices.discard(device_id)
             self._state_asked.discard(device_id)
-        for topic in topics:
-            if self._client is not None:
-                self._client.unsubscribe(topic)
-            self._subscriptions.forget(topic)
+            for topic in topics:
+                self._unsubscribe(topic)
+
+    def _ask_for_state(self, device_id: str) -> None:
+        """Subscribe to a followed device's state, once per connection. Holds
+        ``_follow_lock``."""
+        if device_id in self._state_asked:
+            return
+        self._state_asked.add(device_id)
+        self._subscribe(device_topic(device_id, "state"))
+        self._subscribe(device_topic(device_id, "state/partial"))
 
     def publish_event(self, event_type: str, payload: dict) -> None:
         """Publish a structured event (QoS 1, not retained).
@@ -1812,21 +1838,7 @@ class PluginBase(ABC):
                 self._connection.connected()
                 self._subscriptions.connected()
                 c.reconnect_delay_set(*_RECONNECT_DELAY)
-                # Re-subscribe to the devices we already knew about. On a
-                # reconnect the broker has forgotten our subscriptions, and
-                # on_connect may register the same devices again — which is
-                # idempotent, but this covers a plugin that registers lazily.
-                for device_id in sorted(self._devices.snapshot()):
-                    self._subscribe(device_topic(device_id, "cmd"))
-                # And the devices it follows: a `subscribe_state` made
-                # anywhere but `on_connect` used to be lost at the first
-                # reconnect.
-                with self._state_lock:
-                    following = sorted(self._state_devices)
-                    self._state_asked = set(following)
-                for device_id in following:
-                    self._subscribe(device_topic(device_id, "state"))
-                    self._subscribe(device_topic(device_id, "state/partial"))
+                self._subscribe_again()
                 # The house's time zone, retained by core, as the Rust SDK
                 # does: applied to this process and told to on_time_zone.
                 self._subscribe(TIME_ZONE_TOPIC)
@@ -2037,6 +2049,24 @@ class PluginBase(ABC):
             and parts[4] == "cmd"
         ):
             self._handle_manage_cmd(msg)
+
+    def _subscribe_again(self) -> None:
+        """Ask for the plugin's own devices' commands and the state it follows:
+        on a reconnect the broker has forgotten both. on_connect may register
+        the same devices again, which is idempotent; this covers a plugin that
+        registers lazily. Each is looked at as its turn comes, so what another
+        thread drops meanwhile stays dropped."""
+        for device_id in sorted(self._devices.snapshot()):
+            with self._follow_lock:
+                if device_id in self._devices and device_id not in self._no_commands:
+                    self._subscribe(device_topic(device_id, "cmd"))
+        with self._follow_lock:
+            self._state_asked.clear()
+            following = sorted(self._state_devices)
+        for device_id in following:
+            with self._follow_lock:
+                if device_id in self._state_devices:
+                    self._ask_for_state(device_id)
 
     def _handle_command(self, device_id: str, msg: Any) -> None:
         """Hand a command for one of this plugin's devices to
@@ -2609,10 +2639,12 @@ class PluginBase(ABC):
         first-plugin bug: the device appears in homeCore, its state updates,
         and every command silently goes nowhere.
         """
-        new = device_id not in self._devices
-        self._devices.add(device_id)
-        if new:
-            self._subscribe(device_topic(device_id, "cmd"))
+        with self._follow_lock:
+            ask = device_id not in self._devices or device_id in self._no_commands
+            self._devices.add(device_id)
+            self._no_commands.discard(device_id)
+            if ask:
+                self._subscribe(device_topic(device_id, "cmd"))
 
     def _subscribe(self, topic: str) -> None:
         """Subscribe (QoS 1), keeping the topic so a refusal by the broker
@@ -2620,6 +2652,11 @@ class PluginBase(ABC):
         than going unnoticed."""
         if self._client is not None:
             self._subscriptions.subscribe(self._client, topic, qos=1)
+
+    def _unsubscribe(self, topic: str) -> None:
+        if self._client is not None:
+            self._client.unsubscribe(topic)
+        self._subscriptions.forget(topic)
 
     def _iso_now(self) -> str:
         from datetime import datetime, timezone

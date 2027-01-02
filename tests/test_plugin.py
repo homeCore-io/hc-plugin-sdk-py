@@ -196,6 +196,12 @@ class TestPublishMethods(unittest.TestCase):
 
         expected = [
             call(
+                "homecore/devices/sensor/01/alerts",
+                "",
+                qos=1,
+                retain=True,
+            ),
+            call(
                 "homecore/devices/sensor/01/state",
                 "",
                 qos=1,
