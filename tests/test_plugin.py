@@ -987,6 +987,17 @@ class TestDevicePersistence(unittest.TestCase):
         report = second.reconcile_devices(set())
         self.assertEqual(report.stale_unregistered, ["light.gone"])
 
+    def test_reconcile_says_which_devices_it_could_not_remove_and_keeps_them(self):
+        """Before run() nothing can be sent. The devices were reported as
+        removed and left the list, so nothing tried again."""
+        p = _make_plugin()
+        p._devices.add("light.gone")
+        report = p.reconcile_devices(set())
+        self.assertEqual((report.stale_unregistered, report.failed), ([], ["light.gone"]))
+        _attach_mock_client(p)
+        report = p.reconcile_devices(set())
+        self.assertEqual((report.stale_unregistered, report.failed), (["light.gone"], []))
+
     def test_reconcile_reports_ids_it_never_registered(self):
         p = self._plugin()
         p.enable_device_persistence(self.path)

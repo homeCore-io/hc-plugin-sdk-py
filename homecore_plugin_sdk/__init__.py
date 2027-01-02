@@ -781,6 +781,11 @@ class PluginBase(ABC):
         topic = f"homecore/plugins/{self.PLUGIN_ID}/unregister"
         payload = json.dumps({"device_id": device_id})
         self._publish(topic, payload, qos=1)
+        if self._client is None:
+            # Said by _publish. Nothing has gone out, so the device stays in
+            # the list for the next try.
+            return
+        self._said_offline.discard(device_id)
         with self._follow_lock:
             self._devices.discard(device_id)
             self._no_commands.discard(device_id)
@@ -1046,13 +1051,15 @@ class PluginBase(ABC):
 
         Ids in *live* that were never registered are reported in
         ``unknown_in_live`` and otherwise ignored — register them first if you
-        meant to keep them.
+        meant to keep them. What could not be removed is in ``failed``, and is
+        tried again by the next call.
         """
         known = self._devices.snapshot()
         stale = sorted(known - live)
         unknown = sorted(live - known)
 
-        unregistered = []
+        unregistered: list[str] = []
+        failed: list[str] = []
         for device_id in stale:
             try:
                 self.unregister_device(device_id)
@@ -1064,6 +1071,7 @@ class PluginBase(ABC):
                     device_id,
                 )
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+                failed.append(device_id)
                 logger.warning(
                     "Plugin %s could not remove device %s from homeCore, though its system "
                     "no longer reports it: %s. It stays in the plugin's list and is tried "
@@ -1079,7 +1087,9 @@ class PluginBase(ABC):
                 "register them first if they should be kept",
                 len(unknown),
             )
-        return ReconcileReport(stale_unregistered=unregistered, unknown_in_live=unknown)
+        return ReconcileReport(
+            stale_unregistered=unregistered, unknown_in_live=unknown, failed=failed
+        )
 
     def subscribe_state(self, device_id: str) -> None:
         """Receive *state* updates for a device this plugin does not own.

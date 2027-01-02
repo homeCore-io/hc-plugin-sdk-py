@@ -59,6 +59,9 @@ class ReconcileReport:
     #: caller passed ids it never registered with the SDK. Reported for
     #: diagnosis, no action taken.
     unknown_in_live: list[str] = field(default_factory=list)
+    #: Should have been unregistered and could not be. They stay in the
+    #: plugin's list, so the next reconcile tries them again. Each is logged.
+    failed: list[str] = field(default_factory=list)
 
 
 def scoped_snapshot_path(path: str, plugin_id: str) -> str:
