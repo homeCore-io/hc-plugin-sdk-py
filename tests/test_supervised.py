@@ -100,3 +100,55 @@ def test_a_plugin_whose_core_died_before_it_connected_stops(tmp_path):
     # The plugin holds the pipe too, so this returns once both have gone.
     subprocess.run([sys.executable, "-c", core], stderr=subprocess.PIPE, timeout=60)
     assert says.read_text() == "started\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="parents are only re-assigned on posix")
+def test_a_plugin_that_goes_with_its_core_runs_its_stop_hook(tmp_path):
+    """It ended on the spot, its on_stop not run."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    says = tmp_path / "says"
+    plugin = textwrap.dedent(
+        f"""
+        import sys, threading, time
+        sys.path.insert(0, {root!r})
+        from homecore_plugin_sdk import PluginBase, supervised
+        def say(what):
+            with open({str(says)!r}, "a") as f:
+                f.write(what)
+        class P(PluginBase):
+            PLUGIN_ID = "plugin.orphan"
+            def on_command(self, device_id, payload): pass
+            def on_stop(self): say("left safe;")
+        # Not run(): with no broker it ends at once, and here core's has gone.
+        supervised.watch("plugin.orphan", P().stop)
+        say("started;")
+        time.sleep(60)
+        """
+    )
+    core = textwrap.dedent(
+        f"""
+        import os, subprocess, sys, time
+        env = dict(os.environ, HOMECORE_SUPERVISED=str(os.getpid()))
+        p = subprocess.PIPE
+        subprocess.Popen([sys.executable, "-c", {plugin!r}], env=env, stdout=p, stderr=p)
+        time.sleep(60)
+        """
+    )
+    proc = subprocess.Popen([sys.executable, "-c", core])
+
+    def said(what):
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if says.exists() and what in says.read_text():
+                return True
+            time.sleep(0.05)
+        return False
+
+    try:
+        assert said("started;")
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait()
+        assert said("left safe;")
+    finally:
+        if proc.poll() is None:
+            proc.kill()

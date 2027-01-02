@@ -25,12 +25,17 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 SUPERVISED_ENV = "HOMECORE_SUPERVISED"
 EVERY_S = 2.0
 
 logger = logging.getLogger(__name__)
+#: How long the plugins get to stop once core has gone, as on SIGTERM.
+STOP_WITHIN_S = 1.8
+
 _started = False
+_stops: list[Callable[[], None]] = []
 _lock = threading.Lock()
 _started_by = os.getppid() if hasattr(os, "getppid") else 0
 
@@ -54,12 +59,16 @@ def decide(var: str | None, parent: int) -> int | None:
     return core if core == parent else None
 
 
-def watch(plugin_id: str) -> None:
-    """Start watching, once per process, if core is the parent."""
+def watch(plugin_id: str, stop: Callable[[], None] | None = None) -> None:
+    """Start watching, once per process, if core is the parent. Once it has
+    gone, each *stop* given is called, as on SIGTERM: what a plugin leaves safe
+    then need not go through core."""
     global _started
     if os.name != "posix":
         return
     with _lock:
+        if stop is not None:
+            _stops.append(stop)
         if _started:
             return
         _started = True
@@ -82,9 +91,21 @@ def watch(plugin_id: str) -> None:
         while True:
             time.sleep(EVERY_S)
             if os.getppid() != core:
+                _stop_all()
                 _stop_with_core(plugin_id, core)
 
     threading.Thread(target=loop, name="homecore-watch", daemon=True).start()
+
+
+def _stop_all() -> None:
+    """Every plugin's own stop, for no longer than it may take."""
+    with _lock:
+        threads = [threading.Thread(target=stop, daemon=True) for stop in _stops]
+    deadline = time.monotonic() + STOP_WITHIN_S
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
 
 
 def _stop_with_core(plugin_id: str, core: int) -> None:

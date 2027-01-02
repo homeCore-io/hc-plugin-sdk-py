@@ -688,7 +688,8 @@ kill it 2 seconds later. When `run()` is called from the main thread, SIGTERM
 and Ctrl-C call `stop()`: your `on_stop()`, then every registered device
 offline, the plugin offline, and a disconnect once the broker has those, which
 ends `run()`. `on_stop()` gets 1 second; the goodbye follows even if it has not
-returned. A plugin run from another thread calls `stop()` itself.
+returned. A plugin run from another thread calls `stop()` itself. `stop()` also
+runs when the homeCore that started the plugin has died; the process then ends.
 
 ## Secrets in logs
 

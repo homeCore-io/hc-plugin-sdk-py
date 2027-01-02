@@ -1850,7 +1850,7 @@ class PluginBase(ABC):
                 f"Plugin {self.PLUGIN_ID} has been stopped and cannot run again; "
                 "create a new instance to run it again."
             )
-        supervised.watch(self.PLUGIN_ID)
+        supervised.watch(self.PLUGIN_ID, self.stop)
         try:
             import paho.mqtt.client as mqtt
         except ImportError as exc:
