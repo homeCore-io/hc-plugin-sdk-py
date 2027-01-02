@@ -2357,3 +2357,29 @@ def test_a_handler_that_holds_up_the_loop_is_said_once_without_values(monkeypatc
     assert "a command to device door.1 (code, wait)" in said[0]
     assert "4711" not in said[0]
     assert "homecore/devices/other/1/state" in said[1]
+
+
+def test_a_plugin_that_takes_the_sdks_own_names_is_told_which(monkeypatch, caplog):
+    class Clashing(ConcretePlugin):
+        def __init__(self):
+            super().__init__()
+            self._follow_lock = threading.Lock()  # the SDK's is reentrant
+            self._rooms = {}  # its own, and nobody else's
+
+        def _publish_alerts(self, *args):
+            pass
+
+    monkeypatch.setattr("homecore_plugin_sdk.PluginBase._run", lambda self, mqtt: None)
+    Clashing().run()
+    [said] = [r.getMessage() for r in caplog.records if "names of its own" in r.getMessage()]
+    assert "_follow_lock, _publish_alerts." in said and "_rooms" not in said
+
+
+def test_what_the_sdk_changes_itself_is_no_clash(monkeypatch, caplog, tmp_path):
+    plugin = _make_plugin()
+    plugin.set_diagnostics({"hub": "up"})
+    plugin.subscribe_state("hue.1")
+    plugin.enable_device_persistence(str(tmp_path / "devices.json"))
+    monkeypatch.setattr("homecore_plugin_sdk.PluginBase._run", lambda self, mqtt: None)
+    plugin.run()
+    assert "names of its own" not in caplog.text

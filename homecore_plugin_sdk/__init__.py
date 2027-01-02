@@ -497,6 +497,32 @@ class PluginBase(ABC):
         # connection; the connect callback makes one when the plugin's own
         # on_connect did not.
         self._beat_since_connect = False
+        # The locks and lists the SDK keeps for itself, which it never
+        # replaces: run() looks whether the plugin has (_taken_names).
+        self._sdk_keeps = {
+            name: value
+            for name, value in vars(self).items()
+            if name.startswith("_")
+            and name != "_diagnostics"  # set_diagnostics replaces it
+            and not isinstance(value, (type(None), bool, int, float, str))
+        }
+
+    def _taken_names(self) -> list[str]:
+        """The SDK's own names a plugin's class uses for something of its own.
+
+        A plugin that set ``self._follow_lock`` to a plain lock replaced the
+        SDK's reentrant one, and a reconnect could wait for itself for ever.
+        """
+        mine = {n for n, v in self._sdk_keeps.items() if getattr(self, n, None) is not v}
+        for cls in type(self).__mro__:
+            if cls is PluginBase:
+                break
+            mine |= {
+                n for n in vars(cls)
+                if n.startswith("_") and not n.startswith("__") and n in vars(PluginBase)
+                and n != "_abc_impl"  # Python's own, on every subclass
+            }
+        return sorted(mine)
 
     # ------------------------------------------------------------------
     # Public API
@@ -1950,6 +1976,14 @@ class PluginBase(ABC):
             raise RuntimeError(
                 f"Plugin {self.PLUGIN_ID} has been stopped and cannot run again; "
                 "create a new instance to run it again."
+            )
+        taken = self._taken_names()
+        if taken:
+            logger.error(
+                "Plugin %s uses names of its own that are the SDK's: %s. What the SDK keeps "
+                "there is replaced, so it can fail in ways that are hard to trace, or stop "
+                "answering. Rename them in the plugin",
+                self.PLUGIN_ID, ", ".join(taken),
             )
         supervised.watch(self.PLUGIN_ID, self.stop)
         try:
