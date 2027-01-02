@@ -305,7 +305,24 @@ self.set_diagnostics({"bridges_reachable": 2})  # replaces the whole object
 
 **Dropped commands.** Call `self.dropped_command()` wherever you throw a
 command away (a full queue, a device that isn't ready). The SDK counts one
-itself when `on_command` raises; it logs the exception and keeps running.
+itself when `on_command` raises; it logs the exception, tells homeCore the
+command failed (code `internal`) and keeps running.
+
+**Commands you never see.** Some are not handed to `on_command`, each with a
+warning in the log:
+
+- a *retained* one. The broker sends it again whenever the plugin subscribes,
+  so it would run at every reconnect. homeCore never sends one; whoever did
+  should clear the topic with an empty retained message.
+- one that is not JSON.
+- one that arrives once the plugin is stopping. homeCore is told it failed,
+  code `stopping`.
+
+**Keep handlers quick.** `on_command`, `on_state`, `on_state_partial` and an
+immediate `on_action` run in the plugin's MQTT loop: until one returns, no
+other command is heard and nothing is sent. Hand slow work to a thread of your
+own, or make the action a streaming one. A handler that takes over a second is
+said in the log, once for each kind.
 
 **Command results.** Once you have acted on a command, you can say how it
 went: `ok=False` marks the command failed and shows your message to the
@@ -639,7 +656,7 @@ caused the change, so the UI and the audit log can say so.
 |---|---|
 | `enable_management(interval_secs=, version=, config_path=, capabilities=)` | Heartbeat, remote management, action manifest |
 | `with_ui_dir(dir, version)` | Carry and serve the plugin's own screens |
-| `enable_log_forwarding(min_level=)` | Send your logs to homeCore's live log stream |
+| `enable_log_forwarding(min_level=)` | Send your logs to homeCore's live log stream; `"off"` sends none |
 | `publish_plugin_status(status)` | active / degraded / offline |
 | `publish_event(type, payload)` | A structured event on the bus |
 | `notices` | `.raise_()`, `.clear()`, `.set()`, `.snapshot()` |
@@ -664,13 +681,14 @@ caused the change, so the UI and the audit log can say so.
 | `on_state(device_id, state, retain=False)` | A device you subscribed to changed; `retain` is optional |
 | `on_set_config(config)` | A structured config write |
 | `on_api_access(url, key, scopes)` | homeCore sent REST access (every start) |
-| `on_stop()` | Stopping. Leave what you control safe |
+| `on_stop()` | Stopping. Leave what you control safe; 1 second, on a thread of its own |
 
 **Stopping.** homeCore and a plugin runtime stop a plugin with SIGTERM, and
 kill it 2 seconds later. When `run()` is called from the main thread, SIGTERM
 and Ctrl-C call `stop()`: your `on_stop()`, then every registered device
-offline, the plugin offline, and a disconnect, which ends `run()`. A plugin
-run from another thread calls `stop()` itself.
+offline, the plugin offline, and a disconnect once the broker has those, which
+ends `run()`. `on_stop()` gets 1 second; the goodbye follows even if it has not
+returned. A plugin run from another thread calls `stop()` itself.
 
 ## Secrets in logs
 
