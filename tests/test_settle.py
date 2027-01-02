@@ -114,6 +114,29 @@ def test_an_old_momentary_attribute_is_told_as_known():
     )
 
 
+def test_an_old_button_press_is_told_as_known_and_a_switchs_position_as_it_is():
+    """What a button did is not cleared either. A whole state keeps it, called
+    known."""
+    assert sent(
+        partial(40, "a", {"button_2": "press", "pushed": 2, "last_button": 2}),
+        partial(40, "a", {"pushed": None}),
+        partial(39, "a", {"button_2": "release", "released": 2}),
+        partial(39, "a", {"released": None}),
+        partial(5, "a", {"button_2": "press"}),
+    ) == states(
+        "a",
+        {
+            "last_button": 2, "pushed": None, "button_2": "release", "released": None,
+            "_hc": {"known": ["button_2"]},
+        },
+        {"button_2": "press"},
+    )
+    state = {"button_2": "hold", "button_3": 1, "button_up": "x", "battery_pct": 80}
+    told = {**state, "_hc": {"known": ["button_2"]}}
+    assert sent(whole(40, "a", state)) == [("a/state", told)]
+    assert sent(whole(5, "a", state)) == [("a/state", state)]
+
+
 def test_what_old_partials_remove_adds_up_and_old_ids_are_not_put_on_newer_changes():
     command = {"on": True, "correlation_id": "r", "_hc": {"command_id": "c", "remove": ["x", "y", "z"]}}
     after = {"y": 1, "_hc": {"change": {"kind": "physical"}, "remove": ["on", "w"]}}

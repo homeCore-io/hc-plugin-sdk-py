@@ -20,6 +20,7 @@ The same as the Rust SDK's ``outbox/settle.rs``.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -35,6 +36,8 @@ ALARMS = ("water_detected", "smoke", "co_detected")
 
 #: homeCore's own keys in a state; not attributes.
 _OWN_KEYS = ("_hc", "correlation_id")
+
+_BUTTON = re.compile(r"button_[0-9]+")
 
 WHOLE, PARTIAL, ACTION, NEWEST = "whole", "partial", "action", "newest"
 LEARNED, REGISTER, UNREGISTER, FOR_THE_MOMENT = "learned", "register", "unregister", "moment"
@@ -99,6 +102,13 @@ def _with_names(body: dict, which: str, names: list[str]) -> dict:
     return out
 
 
+def _is_press(name: str, value: Any) -> bool:
+    """Whether an attribute says what a button did: ``button_2: "press"``. One
+    that is a number is a switch's position (Matter's latching ones), and stays
+    one."""
+    return bool(_BUTTON.fullmatch(name)) and isinstance(value, str)
+
+
 _GONE = object()
 
 
@@ -115,9 +125,12 @@ class _Step:
         #: ``body`` is no longer what the message says.
         self.changed = False
         momentary = _names(body, "momentary") if old else []
+        if old:
+            momentary += [k for k, v in body.items() if _is_press(k, v)]
         if momentary:
-            # What the plugin called momentary (a remote's ``last_press``) is
-            # told as what is known now, which starts no rule.
+            # What the plugin called momentary (a remote's ``last_press``), and
+            # where a remote's button is (``button_2``), is told as what is
+            # known now, which starts no rule.
             known = _names(body, "known") + momentary
             self.body = _with_names(_with_names(body, "momentary", []), "known", known)
             self.changed = True
