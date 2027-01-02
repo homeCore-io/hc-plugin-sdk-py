@@ -2275,3 +2275,23 @@ def test_set_log_level_takes_every_level_homecore_offers(root_logger):
         assert root_logger.level == number
     plugin._on_message_handler(_manage_msg("set_log_level", level="loud"))
     assert json.loads(client.publish.call_args[0][1])["status"] == "error"
+
+
+def test_a_handler_that_holds_up_the_loop_is_said_once_without_values(monkeypatch, caplog):
+    monkeypatch.setattr("homecore_plugin_sdk._SLOW_HANDLER_SECS", 0.05, raising=False)
+    plugin = _make_plugin()
+    plugin.subscribe_commands("door.1")
+    plugin.on_command = lambda device_id, command: time.sleep(float(command.get("wait", 0)))
+    plugin.on_state = lambda device_id, state: time.sleep(0.1)
+    door = "homecore/devices/door/1/cmd"
+    plugin._on_message_handler(_make_msg(door, b'{"code": "4711"}'))
+    assert caplog.text == ""
+    slow = b'{"code": "4711", "wait": 0.1, "_hc": {}}'
+    plugin._on_message_handler(_make_msg(door, slow))
+    plugin._on_message_handler(_make_msg(door, slow))
+    plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b"{}"))
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 2
+    assert "a command to device door.1 (code, wait)" in said[0]
+    assert "4711" not in said[0]
+    assert "homecore/devices/other/1/state" in said[1]

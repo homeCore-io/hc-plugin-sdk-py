@@ -51,6 +51,7 @@ import socket
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -183,6 +184,9 @@ _REFUSED_RECONNECT_DELAY = (
 #: The most of an exception's message a management error reply carries.
 _MAX_ERROR_DETAIL = 500
 
+#: A handler that holds up the MQTT loop for longer than this is said.
+_SLOW_HANDLER_SECS = 1.0
+
 #: How long a plugin's own on_stop may take, as in the other SDKs: homeCore
 #: kills a plugin 2 seconds after asking it to stop, and the goodbye still has
 #: to go out.
@@ -246,6 +250,15 @@ def command_fields(command: Any) -> dict[str, Any]:
     if not isinstance(command, dict):
         return {}
     return {k: v for k, v in command.items() if k not in COMMAND_METADATA_KEYS}
+
+
+def _command_name(device_id: str, payload: bytes) -> str:
+    """A command as the log names it: its device, and its action or the
+    attributes it sets. Not their values, which can be a lock's code."""
+    fields = command_fields(json.loads(payload))
+    action = fields.get("action")
+    asks = f"action {action}" if isinstance(action, str) else ", ".join(fields)
+    return f"a command to device {device_id} ({asks})"
 
 
 # For methods whose ``command_id`` parameter hides the function.
@@ -425,6 +438,10 @@ class PluginBase(ABC):
         self._follow_lock = threading.RLock()
         self._dropped_commands = 0
         self._dropped_lock = threading.Lock()
+        # The kinds of handler whose holding up the MQTT loop has been said.
+        self._slow_said: set[str] = set()
+        # Which hooks take which optional keyword, see _takes.
+        self._hooks_taking: dict[str, tuple[Any, bool]] = {}
         # Free-form, plugin-specific facts for whoever is troubleshooting,
         # sent on every heartbeat. See set_diagnostic.
         self._diagnostics: dict[str, Any] = {}
@@ -2067,10 +2084,11 @@ class PluginBase(ABC):
                 state = self._state_of(msg, device_id, "on_state")
                 if isinstance(state, dict):
                     try:
+                        retain = {}
                         if self._on_state_takes_retain():
-                            self.on_state(device_id, state, retain=bool(msg.retain))
-                        else:
-                            self.on_state(device_id, state)
+                            retain = {"retain": bool(msg.retain)}
+                        what = lambda: f"a message on {msg.topic}"  # noqa: E731
+                        self._in_loop("states", what, self.on_state, device_id, state, **retain)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
                         logger.exception(
                             "Plugin %s's on_state raised for a state update of device %s; "
@@ -2083,7 +2101,8 @@ class PluginBase(ABC):
                 patch = self._state_of(msg, device_id, "on_state_partial")
                 if isinstance(patch, dict):
                     try:
-                        self.on_state_partial(device_id, patch)
+                        what = lambda: f"a message on {msg.topic}"  # noqa: E731
+                        self._in_loop("states", what, self.on_state_partial, device_id, patch)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
                         logger.exception(
                             "Plugin %s's on_state_partial raised for a partial state update "
@@ -2185,7 +2204,8 @@ class PluginBase(ABC):
         # Read first: the handler is free to take the payload apart.
         cid = command_id(command)
         try:
-            self.on_command(device_id, command)
+            what = lambda: _command_name(device_id, msg.payload)  # noqa: E731
+            self._in_loop("commands", what, self.on_command, device_id, command)
         except Exception:  # noqa: BLE001 - one bad command must not end the loop
             total = self.dropped_command()
             logger.exception(
@@ -2202,6 +2222,31 @@ class PluginBase(ABC):
                 "internal",
                 "The plugin failed while handling this command",
             )
+
+    def _in_loop(
+        self, kind: str, what: Callable[[], str], handler: Callable, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Call one of the plugin's own handlers, which the MQTT loop waits
+        for. One that takes too long is said, once for each *kind*; *what*
+        names the message, and is asked only then."""
+        started = time.monotonic()
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            took = time.monotonic() - started
+            if took > _SLOW_HANDLER_SECS and kind not in self._slow_said:
+                self._slow_said.add(kind)
+                logger.warning(
+                    "Plugin %s's handler for %s took %.1f s over %s. It runs in the "
+                    "plugin's MQTT loop, so nothing else was heard or sent meanwhile: every "
+                    "later command waited, and after about 90 s the broker drops the "
+                    "connection. The plugin should hand such work to a thread of its own. "
+                    "Said once for each handler until the plugin restarts",
+                    self.PLUGIN_ID,
+                    kind,
+                    took,
+                    what(),
+                )
 
     def _refuse_command(self, device_id: str, command: Any, code: str, message: str) -> None:
         """Answer a command the plugin did not carry out. Runs in the MQTT
@@ -2530,10 +2575,9 @@ class PluginBase(ABC):
             return
 
         try:
-            if self._on_action_takes_caller():
-                result = self.on_action(action, params, None, caller=caller)
-            else:
-                result = self.on_action(action, params, None)
+            who = {"caller": caller} if self._on_action_takes_caller() else {}
+            what = lambda: f"the action {action}"  # noqa: E731
+            result = self._in_loop("actions", what, self.on_action, action, params, None, **who)
         except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
             logger.exception(
                 "Plugin %s's on_action raised for the action %r (request %s); homeCore "
@@ -2550,20 +2594,30 @@ class PluginBase(ABC):
         else:
             self._respond(request_id, extra=result)
 
+    def _takes(self, hook: Any, name: str) -> bool:
+        """Whether *hook* accepts *name* as a keyword. Looked up once per
+        function: it is asked for every state a plugin follows."""
+        function = getattr(hook, "__func__", hook)
+        known = self._hooks_taking.get(name)
+        if known is not None and known[0] is function:
+            return known[1]
+        try:
+            params = inspect.signature(hook).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        takes = any(
+            p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+        )
+        self._hooks_taking[name] = (function, takes)
+        return takes
+
     def _on_action_takes_caller(self) -> bool:
         """Whether this plugin's :meth:`on_action` accepts ``caller=``.
 
         Older plugins override it with ``(action, params, ctx=None)``; they
         keep working, they just do not hear who called.
         """
-        try:
-            sig = inspect.signature(self.on_action)
-        except (TypeError, ValueError):
-            return False
-        return any(
-            p.name == "caller" or p.kind is inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        )
+        return self._takes(self.on_action, "caller")
 
     def _on_state_takes_retain(self) -> bool:
         """Whether this plugin's :meth:`on_state` accepts ``retain=``.
@@ -2571,14 +2625,7 @@ class PluginBase(ABC):
         Older plugins override it with ``(device_id, state)``; they keep
         working, they just do not hear whether a state was retained.
         """
-        try:
-            sig = inspect.signature(self.on_state)
-        except (TypeError, ValueError):
-            return False
-        return any(
-            p.name == "retain" or p.kind is inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        )
+        return self._takes(self.on_state, "retain")
 
     def _start_stream(
         self,
