@@ -88,7 +88,7 @@ from .streaming import StreamContext, StreamTerminated
 from .subscriptions import SubscriptionAnswers
 from . import limits as limits
 from .limits import MAX_PUBLISH_BYTES, MessageTooLargeError
-from .unsent import Unsent
+from .unsent import HeldLines, Unsent
 
 __all__ = [
     "PluginBase",
@@ -488,6 +488,7 @@ class PluginBase(ABC):
         # what the last one failed with goes out before anything newer.
         self._publish_lock = threading.RLock()
         self._unsent = Unsent(lambda: self.PLUGIN_ID)
+        self._held_lines = HeldLines()
         # Whether the last heartbeat was too large to carry its notices.
         self._heartbeat_too_large = False
         # Whether a heartbeat has been made since the broker last accepted a
@@ -2088,6 +2089,10 @@ class PluginBase(ABC):
                         self._beat()
                     if self._connection.connects > 1:
                         self._beat_again_soon()
+                # After all the rest: what was logged while it was away.
+                self._held_lines.send(
+                    lambda topic, line: self._publish(topic, line, qos=0, quiet=True)
+                )
             else:
                 wait = self._connection.login_refused(str(reason_code))
                 logger.error(
@@ -2416,6 +2421,12 @@ class PluginBase(ABC):
                 hook,
             )
             return None
+
+    def _forward_line(self, topic: str, payload: str) -> None:
+        """Send a log line, or keep it until there is a connection."""
+        connected = self._client is not None and self._client.is_connected()
+        if not self._held_lines.add(topic, payload, connected):
+            self._publish(topic, payload, qos=0, retain=False, quiet=True)
 
     def _publish(
         self,
@@ -2970,6 +2981,6 @@ class MqttLogHandler(logging.Handler):
                     "broker accepts; the plugin's own log has all of it)"
                 )
                 payload = json.dumps(log_line)
-            self._plugin._publish(topic, payload, qos=0, retain=False, quiet=True)
+            self._plugin._forward_line(topic, payload)
         except Exception:
             self.handleError(record)

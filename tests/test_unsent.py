@@ -618,3 +618,49 @@ def test_a_press_while_the_connection_is_out_is_told(running, frozen):
     broker.wait_for(lambda: (STATE, json_fresh(2)) in broker.messages(2))
     told = [json.loads(p) for t, p in broker.messages(2) if t.endswith("/2/state/partial")]
     assert told == steps
+
+
+def test_log_lines_of_a_short_outage_go_out_after_it(running):
+    """Just what somebody looks for after one: they went nowhere but the
+    plugin's own output."""
+    plugin, broker = running
+    log = logging.getLogger("t.outage")
+    handler = homecore_plugin_sdk.MqttLogHandler(plugin)
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        broker.away = True
+        broker.hang_up()
+        broker.wait_for(lambda: not plugin._client.is_connected())
+        for n in range(unsent_mod.MAX_LINES + 50):
+            log.info("line %d", n)
+        plugin.publish_state("t.2", {"n": 1})
+        broker.away = False
+
+        def lines():
+            return [json.loads(p)["message"] for t, p in broker.messages(2) if t.endswith("/logs")]
+
+        broker.wait_for(lambda: len(lines()) == unsent_mod.MAX_LINES)
+        log.info("after")
+        broker.wait_for(lambda: len(lines()) == unsent_mod.MAX_LINES + 1)
+    finally:
+        log.removeHandler(handler)
+    assert lines() == [f"line {n}" for n in range(50, unsent_mod.MAX_LINES + 50)] + ["after"]
+    topics = [t for t, _ in broker.messages(2)]
+    first = topics.index("homecore/plugins/plugin.unsent_test/logs")
+    assert topics.index("homecore/devices/t/2/state") < topics.index(STATE) < first
+
+
+def test_old_log_lines_are_not_sent(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(unsent_mod.time, "monotonic", lambda: clock[0])
+    held, sent = unsent_mod.HeldLines(), []
+    assert held.add("logs", "old", connected=False)
+    clock[0] += 20
+    assert held.add("logs", "newer", connected=False)
+    clock[0] += 20
+    # Behind those that wait, not ahead.
+    assert held.add("logs", "newest", connected=True)
+    held.send(lambda topic, line: sent.append(line))
+    assert sent == ["newer", "newest"]
+    assert not held.add("logs", "now", connected=True)

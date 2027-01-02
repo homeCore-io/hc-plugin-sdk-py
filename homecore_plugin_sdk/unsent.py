@@ -26,8 +26,8 @@ published on it, and publishes them again under the Rust SDK's rules
   cause, and no more than :data:`MAX_HELD` are held: to stay below it, steps
   are made one before their time, and only then are any dropped.
 
-Messages paho never held are not covered: QoS 0 (the forwarded log lines),
-which paho drops while there is no connection.
+paho drops QoS 0 messages while there is no connection: the forwarded log
+lines. :class:`HeldLines` keeps the newest of those.
 
 **While a connection is being made** paho would put a publish on the wire as
 soon as it has a socket, before the broker has accepted the login and so
@@ -46,6 +46,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 from .settle import FOR_THE_MOMENT, MOMENT, Held, kind_of, settle
@@ -59,6 +60,9 @@ MAX_SENDS = 3
 
 #: The most messages held for the next connection.
 MAX_HELD = 1024
+
+#: The most log lines held for the next connection.
+MAX_LINES = 200
 
 
 def keep(messages: list[Held], now: float | None = None) -> tuple[list[Held], int, int]:
@@ -280,3 +284,34 @@ class Unsent:
         with self._lock:
             self._sent.update(resent)
             self._made.update(made)
+
+
+class HeldLines:
+    """The newest log lines made while there is no connection, for homeCore's
+    live log: :data:`MAX_LINES` of the last :data:`.settle.MOMENT` seconds. They
+    are kept apart, take no place from anything, and go last. Nothing is logged
+    from here, as it runs inside the logger."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lines: deque[tuple[float, str, str]] = deque(maxlen=MAX_LINES)
+
+    def add(self, topic: str, payload: str, connected: bool) -> bool:
+        """Keep a line, when there is no connection or older ones wait. False
+        when it can go out now."""
+        with self._lock:
+            if connected and not self._lines:
+                return False
+            self._lines.append((time.monotonic(), topic, payload))
+            return True
+
+    def send(self, publish: Callable[[str, str], None]) -> None:
+        """Hand each line on, oldest first. *publish* is called without the
+        lock: it takes another, under which a line may be logged."""
+        while True:
+            with self._lock:
+                if not self._lines:
+                    return
+                made, topic, payload = self._lines.popleft()
+            if time.monotonic() - made <= MOMENT:
+                publish(topic, payload)

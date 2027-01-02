@@ -367,8 +367,8 @@ the newest value of each attribute; but a leak, smoke or carbon monoxide is told
 however long ago it was, and so is its end. A command's result or an event is not
 sent once it is 30 seconds old. Of other retained topics and the heartbeat the
 latest is sent. A message that three connections in a row failed with is dropped,
-and no more than 1024 are held; both are logged. Forwarded log lines
-(QoS 0) are not held. A publish made while a connection is still being made
+and no more than 1024 are held; both are logged. Of the forwarded
+log lines the newest 200 of the last 30 seconds are sent, after all the rest. A publish made while a connection is still being made
 waits until those messages have gone. With management on, a heartbeat goes out
 as soon as the plugin is connected again, whether or not `on_connect` calls
 `enable_management` a second time. This needs paho-mqtt 2.2.0 or newer, which
