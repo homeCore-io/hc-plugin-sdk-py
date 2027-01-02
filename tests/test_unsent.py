@@ -439,3 +439,76 @@ def test_a_heartbeat_goes_out_straight_after_a_reconnect_and_only_one(monkeypatc
         thread.join(timeout=5)
         broker.close()
     assert not thread.is_alive(), "run() did not end after stop()"
+
+
+# ── one thread writes ──────────────────────────────────────────────────
+
+
+def test_only_the_loop_writes_to_the_connection(running):
+    """Each publish used to write to the socket from its own thread: two at
+    once could go out in the wrong order, or one inside another."""
+    plugin, broker = running
+    client = plugin._client
+    writers, send = set(), client._sock_send
+
+    def sock_send(data):
+        writers.add(threading.current_thread().name)
+        return send(data)
+
+    client._sock_send = sock_send
+
+    def publish(k):
+        for n in range(50):
+            plugin.publish_event(f"from_{k}", {"n": n})
+
+    threads = [threading.Thread(target=publish, args=(k,)) for k in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    broker.wait_for(lambda: len(broker.messages()) == 201)
+    assert writers == {"plugin-under-test"}
+    for k in range(4):
+        mine = [p for t, p in broker.messages() if t == f"homecore/events/from_{k}"]
+        assert mine == [f'{{"n": {n}}}' for n in range(50)]
+
+
+def test_a_publish_from_another_thread_does_not_wait_for_the_loop(running):
+    """paho's loop looks for something to write once a second unless woken."""
+    plugin, broker = running
+    started = time.monotonic()
+    for n in range(10):
+        plugin.publish_event("note", {"n": n})
+        broker.wait_for(lambda n=n: (EVENT, f'{{"n": {n}}}') in broker.messages())
+    assert time.monotonic() - started < 3
+
+
+def test_a_connection_lost_while_two_threads_publish_does_not_stop_the_plugin(running):
+    """A publish that found the connection gone waited for the loop to finish
+    its callback, and that callback, publishing, waited for it, for ever."""
+    plugin, broker = running
+    plugin.register_device("t.1", "T", {})
+    client = plugin._client
+    writing, in_callback = threading.Event(), threading.Event()
+    write = client._packet_write
+
+    def packet_write():
+        if threading.current_thread().name == "plugin-under-test":
+            return write()
+        writing.set()
+        in_callback.wait(5)
+        time.sleep(0.1)
+        return 7  # MQTT_ERR_CONN_LOST
+
+    client._packet_write = packet_write
+
+    def on_command(device_id, payload):
+        in_callback.set()
+        time.sleep(0.05)
+        plugin.publish_event("answered", {})
+
+    plugin.on_command = on_command
+    threading.Thread(target=plugin.publish_event, args=("note", {}), daemon=True).start()
+    writing.wait(0.5)
+    broker.send("homecore/devices/t/1/cmd", b"{}")
+    broker.wait_for(lambda: ("homecore/events/answered", "{}") in broker.messages())

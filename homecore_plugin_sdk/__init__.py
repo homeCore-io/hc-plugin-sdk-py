@@ -1843,6 +1843,7 @@ class PluginBase(ABC):
         client.on_subscribe = _on_subscribe
         client.on_publish = _on_publish
         client.on_socket_open = _on_socket_open
+        unbound.write_from_the_loop(client)
 
         # SIGTERM is how homeCore and a plugin runtime stop a plugin. Python's
         # default ends the process on the spot, leaving every device "online"
