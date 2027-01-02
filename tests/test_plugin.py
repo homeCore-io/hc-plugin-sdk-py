@@ -140,6 +140,57 @@ class TestPublishMethods(unittest.TestCase):
             retain=True,
         )
 
+    def test_a_state_that_does_not_show_a_command_was_done_goes_without_its_id(self):
+        """A lock told to lock that jammed, or reported its battery a moment
+        later, confirmed the command: its id went out with any change credited
+        to it."""
+        plugin = _make_plugin()
+        mc = _attach_mock_client(plugin)
+        hc = {
+            "command_id": "c-1",
+            "command": {"source": "rule", "actor_name": "Night", "correlation_id": "run-1"},
+        }
+        for command, report, done in [
+            ({"locked": True}, {"locked": True, "battery_pct": 80}, True),
+            ({"locked": True}, {"battery_pct": 80}, False),
+            ({"locked": True}, {"locked": False, "jammed": True}, False),
+            ({"brightness_pct": 50}, {"brightness_pct": 49.8}, True),
+            ({"brightness_pct": 50}, {"brightness_pct": None}, False),
+            ({"mode": "Heat"}, {"mode": "heat"}, True),
+            ({"mode": "heat"}, {"mode": "off"}, False),
+            ({"on": True, "brightness_pct": 50}, {"on": True}, True),
+            ({"action": "play"}, {"playback_state": "playing"}, True),
+            ({}, {"on": True}, True),
+        ]:
+            with self.subTest(command=command, report=report):
+                mc.publish.reset_mock()
+                full = {**command, "_hc": hc}
+                plugin.publish_state_partial_for_command("light.01", report, full)
+                plugin.publish_state_for_command("light.01", report, full)
+                partial, whole = (json.loads(c.args[1]) for c in mc.publish.call_args_list)
+                self.assertEqual(partial["_hc"].get("command_id") == "c-1", done)
+                for message in (partial, whole):
+                    change = message["_hc"]["change"]
+                    self.assertEqual(change.get("correlation_id") == "run-1", done)
+                    self.assertEqual(change["actor_name"], "Night")
+
+    def test_a_state_that_makes_an_offline_device_read_online_is_said_once(self):
+        """homeCore takes a state as a sign of life: one published for a device
+        just called offline had it read online, with nothing to say why."""
+        plugin = _make_plugin()
+        _attach_mock_client(plugin)
+        log = "homecore_plugin_sdk"
+        plugin.publish_availability("light.01", False)
+        with self.assertLogs(log, level="DEBUG") as said:
+            plugin.publish_state("light.02", {"on": True})
+            plugin.publish_state_partial("light.01", {"on": True})
+            plugin.publish_state("light.01", {"on": True})
+            plugin.publish_availability("light.01", False)
+            plugin.publish_availability("light.01", True)
+            plugin.publish_state("light.01", {"on": True})
+        about = [line for line in said.output if "last said is offline" in line]
+        self.assertEqual(len(about), 1, said.output)
+
     def test_register_device(self):
         plugin = _make_plugin()
         mc = _attach_mock_client(plugin)

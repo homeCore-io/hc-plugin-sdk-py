@@ -96,6 +96,7 @@ __all__ = [
     "removal_patch",
     "command_id",
     "command_fields",
+    "asked_by_command",
     "COMMAND_METADATA_KEYS",
     # Notices
     "PluginNotice",
@@ -263,6 +264,41 @@ def _command_name(device_id: str, payload: bytes) -> str:
 
 # For methods whose ``command_id`` parameter hides the function.
 _command_id_of = command_id
+
+
+def asked_by_command(change: dict) -> dict:
+    """*change* (from :meth:`PluginBase.change_from_command`) saying who asked,
+    without the command's ids: for a change that follows from a command but
+    does not show that it was done, such as a lock that jams on being told to
+    lock. Give it as ``change=`` to :meth:`PluginBase.publish_state_partial`.
+    homeCore then says who was behind the change, and goes on waiting for the
+    command."""
+    return {k: v for k, v in change.items() if k != "correlation_id"}
+
+
+def _shows_it_was_done(command: Any, report: Any) -> bool:
+    """Whether *report* can be taken as showing that *command* was done.
+
+    Not when it says otherwise of something the command set (``locked: False``
+    after a command to lock), nor when it says nothing of any of it (a lock's
+    battery level). Judged as homeCore judges a report without an id: switches
+    and words must be equal, and a number only has to be there. An action names
+    no attribute its report could be held against, so there the plugin is
+    believed. The same rules as the Rust SDK's (``publisher.rs``).
+    """
+    asked = command_fields(command)
+    if not asked or "action" in asked or not isinstance(report, dict):
+        return True
+
+    def said(want: Any, got: Any) -> bool:
+        if isinstance(want, bool):
+            return got is want
+        if isinstance(want, str):
+            return isinstance(got, str) and got.lower() == want.lower()
+        return want is None or got is not None
+
+    both = [(want, report[name]) for name, want in asked.items() if name in report]
+    return bool(both) and all(said(want, got) for want, got in both)
 
 
 def _with_command_id(patch: Any, command: Any) -> Any:
@@ -633,15 +669,14 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a full state update caused by a homeCore command."""
-        self.publish_state(
-            device_id,
-            state,
-            change=self.change_from_command(
-                command_payload,
-                fallback_source=fallback_source,
-            ),
+        """Publish a full state update caused by a homeCore command.
+
+        homeCore takes it as proof that the command was done, unless the state
+        says otherwise: see :meth:`publish_state_partial_for_command`."""
+        change, _ = self._change_reported(
+            device_id, command_payload, state, fallback_source
         )
+        self.publish_state(device_id, state, change=change)
 
     def publish_state_partial_for_command(
         self,
@@ -651,17 +686,45 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a partial state update caused by a homeCore command.
+        """Publish a partial state update caused by a homeCore command:
+        **this is what came of it**.
 
-        It carries the command's id, so homeCore confirms that command."""
+        It carries the command's id, which homeCore takes as proof that the
+        command was done. So don't credit a command with everything the device
+        reports in the seconds after it: a lock told to lock that reported
+        ``jammed``, or only its battery, counted as locked. The id is left out
+        when the patch contradicts an attribute the command sets, or has none
+        of them; who asked is said all the same. For an action
+        (``{"action": ...}``) that can't be told, and the plugin is believed:
+        use :func:`asked_by_command` when the change doesn't show the action
+        was done. A command done that shows in other attributes than it named
+        needs its result: :meth:`publish_command_result`."""
+        change, done = self._change_reported(
+            device_id, command_payload, patch, fallback_source
+        )
         self.publish_state_partial(
             device_id,
-            _with_command_id(patch, command_payload),
-            change=self.change_from_command(
-                command_payload,
-                fallback_source=fallback_source,
-            ),
+            _with_command_id(patch, command_payload) if done else patch,
+            change=change,
         )
+
+    def _change_reported(
+        self, device_id: str, command: dict, report: dict, fallback_source: str | None
+    ) -> tuple[dict, bool]:
+        """Who asked for *command*, for a *report* that follows from it, and
+        whether the report can show that it was done: the command's ids are in
+        the change only then."""
+        change = self.change_from_command(command, fallback_source=fallback_source)
+        if _shows_it_was_done(command, report):
+            return change, True
+        logger.debug(
+            "The state plugin %s publishes for a command to %s does not show that it was "
+            "done, so it goes out without the command's id. homeCore waits for a state "
+            "that does, or for the command's result",
+            self.PLUGIN_ID,
+            device_id,
+        )
+        return asked_by_command(change), False
 
     def register_device(
         self,
@@ -1089,6 +1152,8 @@ class PluginBase(ABC):
         for device_id in stale:
             try:
                 self.unregister_device(device_id)
+                if device_id in self._devices:
+                    raise RuntimeError("the plugin has not connected yet")
                 unregistered.append(device_id)
                 logger.info(
                     "Plugin %s removed device %s from homeCore: it was registered before "
