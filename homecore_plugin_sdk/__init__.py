@@ -2450,7 +2450,7 @@ class PluginBase(ABC):
                 return
             info = self._client.publish(topic, payload, qos=qos, retain=retain)
             if qos > 0:
-                self._unsent.published(self._client)
+                self._unsent.published(self._client, getattr(info, "mid", None))
         if not quiet and getattr(info, "rc", 0) == _PAHO_QUEUE_FULL:
             logger.error(
                 "Plugin %s's message on %s was not taken by the MQTT client: its queue of "

@@ -361,7 +361,9 @@ its connection ends without a goodbye, the broker publishes `offline`
 (retained) on `homecore/plugins/{plugin_id}/status`, the same message `stop()`
 sends. Messages the failed connection took with it are sent on the next one,
 oldest first and before anything newer; a retained topic and the heartbeat keep
-only their latest. A message that three connections in a row failed with is
+only their latest, and a device's partial states go as one, with the newest
+value of each attribute. What is for the moment (a command's result, an event)
+is not sent once it is 30 seconds old. A message that three connections in a row failed with is
 dropped, and no more than 1024 are held; both are logged. Forwarded log lines
 (QoS 0) are not held. A publish made while a connection is still being made
 waits until those messages have gone. With management on, a heartbeat goes out

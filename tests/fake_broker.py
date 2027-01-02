@@ -49,6 +49,8 @@ class FakeBroker:
         #: Cleared, a CONNECT is read but not answered until it is set.
         self.accept = threading.Event()
         self.accept.set()
+        #: Set, every new connection is closed at once: the broker is away.
+        self.away = False
         self.connections = 0
         self.wills: list[Will | None] = []
         self.published: list[Published] = []
@@ -112,6 +114,9 @@ class FakeBroker:
                 conn, _ = self._server.accept()
             except OSError:
                 return
+            if self.away:
+                _close(conn)
+                continue
             threading.Thread(
                 target=self._serve, args=(conn,), daemon=True, name="fake-broker-conn"
             ).start()

@@ -4,6 +4,7 @@ and bounded, and the broker is left a will.
 The tests in the second half use the real paho client against the small
 broker in fake_broker.py: what paho does on a reconnect is the thing under
 test, and a mock of paho would only say what the mock does."""
+import json
 import logging
 import threading
 import time
@@ -66,6 +67,68 @@ def test_no_more_than_the_limit_is_held_and_what_the_broker_keeps_goes_last():
     assert dropped == 3 and kept[0].topic == "s/3" and len(kept) == MAX_HELD
 
 
+def _partial(device, patch, **more):
+    return Held(f"homecore/devices/t/{device}/state/partial", json.dumps(patch).encode(), 1, False, **more)
+
+
+def _plugin(kind, body):
+    return _held(f"homecore/plugins/plugin.t/{kind}", json.dumps(body))
+
+
+def _kept(*messages):
+    """What is sent again of *messages*, as the end of each topic and its JSON."""
+    kept, _, _ = keep(list(messages), _retained)
+    return [
+        (h.topic.removeprefix("homecore/").split("/", 2)[2], json.loads(h.payload)) for h in kept
+    ]
+
+
+def test_partial_states_add_up_and_a_whole_one_takes_their_place():
+    state = Held("homecore/devices/t/b/state", b'{"whole": true}', 1, True)
+    assert _kept(
+        _partial("a", {"on": True, "level": 3}),
+        _partial("b", {"old": 1}),
+        _partial("a", {"level": 4, "color": None}),
+        state,
+        _partial("b", {"since": 2}),
+    ) == [
+        ("a/state/partial", {"on": True, "level": 4, "color": None}),
+        ("b/state", {"whole": True}),
+        ("b/state/partial", {"since": 2}),
+    ]
+
+
+def test_what_partials_remove_adds_up_and_old_ids_are_not_put_on_newer_changes():
+    command = {"on": True, "correlation_id": "r", "_hc": {"command_id": "c", "remove": ["x", "y", "z"]}}
+    after = {"y": 1, "_hc": {"change": {"kind": "physical"}, "remove": ["on", "w"]}}
+    [(_, patch)] = _kept(_partial("a", command), _partial("a", after))
+    assert patch == {"y": 1, "_hc": {"change": {"kind": "physical"}, "remove": ["x", "z", "on", "w"]}}
+    # Alone, it is sent as it was.
+    assert _kept(_partial("a", command)) == [("a/state/partial", command)]
+
+
+def test_partials_that_do_not_add_up_are_all_sent():
+    big = "x" * (unsent_mod.limits.MAX_PUBLISH_BYTES * 2 // 3)
+    assert len(_kept(_partial("a", {"k": big}), _partial("a", {"l": big}))) == 2
+    assert len(_kept(_partial("a", [1]), _partial("a", {"n": 2}))) == 2
+
+
+def test_a_device_is_registered_once_and_before_what_it_says():
+    old, new = ({"device_id": "t.a", "name": n} for n in ("Old", "New"))
+    state = Held("homecore/devices/t/a/state", b"{}", 1, True)
+    assert _kept(_plugin("register", old), state, _plugin("register", new)) == [
+        ("register", new),
+        ("a/state", {}),
+    ]
+    gone = {"device_id": "t.a"}
+    assert _kept(
+        _plugin("register", old), _plugin("unregister", gone), _plugin("register", new)
+    ) == [("unregister", gone), ("register", new)]
+    assert _kept(
+        _plugin("state/set", {"key": "k", "old": 1}), _plugin("state/set", {"old": None})
+    ) == [("state/set", {"key": "k", "old": None})]
+
+
 class StubClient:
     """paho as far as Unsent uses it: the messages it holds, in order."""
 
@@ -118,6 +181,26 @@ def test_a_message_every_connection_fails_with_is_given_up(caplog):
         for mid in range(1, 100):
             if all(m.mid != mid for m in client.held):
                 unsent.acknowledged(mid)
+
+
+def test_what_was_for_the_moment_is_not_sent_much_later(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(unsent_mod.time, "monotonic", lambda: clock[0])
+    client, unsent = StubClient(), Unsent(lambda: "plugin.t", set)
+
+    def publish(topic, retain=False):
+        info = client.publish(topic, b"{}", qos=1, retain=retain)
+        unsent.published(client, info.mid)
+
+    publish("homecore/events/device_button")
+    publish(STATE, retain=True)
+    publish("homecore/plugins/plugin.t/register")
+    publish("homecore/devices/t/1/state/partial")
+    clock[0] += 600
+    publish("homecore/events/note")
+    client.up = True
+    unsent.connected(client)
+    assert [m.topic.rsplit("/", 1)[1] for m in client.held] == ["state", "register", "partial", "note"]
 
 
 def test_an_acknowledged_message_does_not_count_against_a_later_one():
@@ -540,3 +623,26 @@ def test_a_connection_lost_while_two_threads_publish_does_not_stop_the_plugin(ru
     writing.wait(0.5)
     broker.send("homecore/devices/t/1/cmd", b"{}")
     broker.wait_for(lambda: ("homecore/events/answered", "{}") in broker.messages())
+
+
+def test_a_plugins_loop_goes_on_while_the_broker_is_away(running):
+    """It publishes more than is ever held; nothing waits, and the newest of
+    everything arrives when the broker is back."""
+    plugin, broker = running
+    broker.away = True
+    broker.hang_up()
+    broker.wait_for(lambda: not plugin._client.is_connected())
+    started = time.monotonic()
+    last = 3 * MAX_HELD - 1
+    for n in range(last + 1):
+        plugin.publish_state("t.3", {"tick": n})
+        plugin.publish_state_partial("t.2", {"even" if n % 2 == 0 else "odd": n})
+    assert time.monotonic() - started < 20
+    broker.away = False
+    broker.wait_for(lambda: (STATE, json_fresh(2)) in broker.messages(2))
+    held = [(t, json.loads(p)) for t, p in broker.messages(2)]
+    assert held == [
+        ("homecore/devices/t/3/state", {"tick": last}),
+        ("homecore/devices/t/2/state/partial", {"odd": last, "even": last - 1}),
+        (STATE, {"fresh": 2}),
+    ]
