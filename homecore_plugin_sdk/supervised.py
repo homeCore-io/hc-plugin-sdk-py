@@ -11,6 +11,11 @@ A plugin started any other way (by hand, by systemd, in its own container) has
 no such variable and is left alone. One started by core through another
 process, a launcher script that doesn't ``exec``, has a parent that isn't core,
 and is left alone too, rather than stopped by mistake.
+
+Who started it is noted as the SDK is imported. Looked at only when the
+plugin first connects, which can be minutes later (finding a hub, signing in),
+a core that had died meanwhile could not be told from a launcher, and the
+plugin stayed beside the next core's copy.
 """
 
 from __future__ import annotations
@@ -27,6 +32,17 @@ EVERY_S = 2.0
 logger = logging.getLogger(__name__)
 _started = False
 _lock = threading.Lock()
+_started_by = os.getppid() if hasattr(os, "getppid") else 0
+
+
+def _after_fork_in_child() -> None:
+    """A forked child was started by the plugin, not by core."""
+    global _started_by
+    _started_by = os.getppid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def decide(var: str | None, parent: int) -> int | None:
@@ -48,7 +64,11 @@ def watch(plugin_id: str) -> None:
             return
         _started = True
     var = os.environ.get(SUPERVISED_ENV)
-    core = decide(var, os.getppid())
+    parent = os.getppid()
+    gone = decide(var, _started_by)
+    if gone is not None and parent != gone:
+        _stop_with_core(plugin_id, gone)
+    core = decide(var, parent)
     if core is None:
         if var is not None:
             logger.info(
@@ -62,18 +82,22 @@ def watch(plugin_id: str) -> None:
         while True:
             time.sleep(EVERY_S)
             if os.getppid() != core:
-                msg = (
-                    f"homeCore (pid {core}), which started plugin {plugin_id}, has "
-                    "stopped; the plugin stops too, so the copy the next homeCore "
-                    "starts runs alone"
-                )
-                # Its output went to core, which is gone: writing may fail, and
-                # mustn't keep the plugin from stopping.
-                try:
-                    logger.warning(msg)
-                    print(msg, file=sys.stderr, flush=True)
-                except Exception:
-                    pass
-                os._exit(0)
+                _stop_with_core(plugin_id, core)
 
     threading.Thread(target=loop, name="homecore-watch", daemon=True).start()
+
+
+def _stop_with_core(plugin_id: str, core: int) -> None:
+    """Exit, as core, which started this plugin, has gone."""
+    msg = (
+        f"homeCore (pid {core}), which started plugin {plugin_id}, has stopped; the "
+        "plugin stops too, so the copy the next homeCore starts runs alone"
+    )
+    # Its output went to core, which is gone: writing may fail, and mustn't keep
+    # the plugin from stopping.
+    try:
+        logger.warning(msg)
+        print(msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    os._exit(0)

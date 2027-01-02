@@ -67,3 +67,36 @@ def test_a_plugin_stops_when_the_core_that_started_it_is_killed(tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="parents are only re-assigned on posix")
+def test_a_plugin_whose_core_died_before_it_connected_stops(tmp_path):
+    """It took itself for one started through a launcher, and ran on beside
+    the next core's copy."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    says = tmp_path / "says"
+    plugin = textwrap.dedent(
+        f"""
+        import os, sys, time
+        sys.path.insert(0, {root!r})
+        from homecore_plugin_sdk import supervised
+        core = os.getppid()
+        open({str(says)!r}, "a").write("started\\n")
+        while os.getppid() == core:
+            time.sleep(0.01)
+        supervised.watch("plugin.test")
+        open({str(says)!r}, "a").write("stayed\\n")
+        """
+    )
+    core = textwrap.dedent(
+        f"""
+        import os, subprocess, sys, time
+        env = dict(os.environ, HOMECORE_SUPERVISED=str(os.getpid()))
+        p = subprocess.Popen([sys.executable, "-c", {plugin!r}], env=env)
+        while not os.path.exists({str(says)!r}):
+            time.sleep(0.01)
+        """
+    )
+    # The plugin holds the pipe too, so this returns once both have gone.
+    subprocess.run([sys.executable, "-c", core], stderr=subprocess.PIPE, timeout=60)
+    assert says.read_text() == "started\n"
