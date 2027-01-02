@@ -55,6 +55,7 @@ def _make_msg(topic: str, payload: bytes) -> MagicMock:
     msg = MagicMock()
     msg.topic = topic
     msg.payload = payload
+    msg.retain = False
     return msg
 
 
@@ -270,15 +271,104 @@ class TestCommandRouting(unittest.TestCase):
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [("light.01", {"on": True})])
 
-    def test_invalid_json_payload(self):
+    def test_a_command_that_is_not_json_is_ignored_and_said(self):
+        """As in the Rust SDK; it used to be handed on as ``{"raw": …}``, which
+        no plugin knows what to do with."""
         plugin = _make_plugin()
         plugin.subscribe_commands("light.01")
         msg = _make_msg("homecore/devices/light/01/cmd", b"not-json")
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        self.assertIn("is not JSON", cm.output[0])
+
+    def test_a_retained_command_is_not_run(self):
+        """The broker sends a command someone published retained again at every
+        reconnect, and it was run each time."""
+        plugin = _make_plugin()
+        plugin.subscribe_commands("light.01")
+        msg = _make_msg("homecore/devices/light/01/cmd", b'{"action": "toggle"}')
+        msg.retain = True
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        self.assertIn("should clear the topic", cm.output[0])
+        msg.retain = False
         plugin._on_message_handler(msg)
         self.assertEqual(len(plugin.commands), 1)
-        device_id, payload = plugin.commands[0]
-        self.assertEqual(device_id, "light.01")
-        self.assertIn("raw", payload)
+
+    def _results(self, mock):
+        return [
+            json.loads(c[0][1])
+            for c in mock.publish.call_args_list
+            if c[0][0] == "homecore/devices/light/01/cmd/result"
+        ]
+
+    def test_a_command_that_arrives_while_stopping_is_refused_and_answered(self):
+        """It was handed to the plugin and could undo what on_stop had just
+        left safe."""
+        plugin = _make_plugin()
+        mock = _attach_mock_client(plugin)
+        plugin.register_device_typed("light.01", "One", "light")
+        command = json.dumps({"on": True, "_hc": {"command_id": "c-9"}}).encode()
+        msg = _make_msg("homecore/devices/light/01/cmd", command)
+        # While the plugin's own hook is at work, and after it.
+        plugin.on_stop = lambda: plugin._on_message_handler(msg)
+        plugin.stop()
+        plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        refused = {
+            "ok": False,
+            "code": "stopping",
+            "message": "The plugin is stopping and did not take this command",
+            "command_id": "c-9",
+        }
+        self.assertEqual(self._results(mock), [refused, refused])
+        self.assertEqual(plugin.dropped_commands, 0)
+
+    def test_a_command_whose_handler_raises_is_answered_as_failed(self):
+        plugin = _make_plugin()
+        mock = _attach_mock_client(plugin)
+        plugin.register_device_typed("light.01", "One", "light")
+
+        def boom(device_id, payload):
+            payload.clear()
+            raise RuntimeError("boom")
+
+        plugin.on_command = boom
+        command = json.dumps({"on": True, "_hc": {"command_id": "c-3"}}).encode()
+        plugin._on_message_handler(_make_msg("homecore/devices/light/01/cmd", command))
+        # One from a homeCore without command ids.
+        plugin._on_message_handler(_make_msg("homecore/devices/light/01/cmd", b"{}"))
+        failed = {
+            "ok": False,
+            "code": "internal",
+            "message": "The plugin failed while handling this command",
+        }
+        self.assertEqual(self._results(mock), [{**failed, "command_id": "c-3"}, failed])
+        self.assertEqual(plugin.dropped_commands, 2)
+
+    def test_a_management_command_that_is_not_an_object_does_not_end_the_loop(self):
+        plugin = _make_plugin()
+        _attach_mock_client(plugin)
+        plugin._management_enabled = True
+        for payload in (b"[]", b"null", b"5", b"not-json", b"\xff"):
+            with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+                plugin._on_message_handler(
+                    _make_msg("homecore/plugins/plugin.test/manage/cmd", payload)
+                )
+            self.assertIn("is not a JSON object", cm.output[0])
+
+    def test_a_state_that_is_not_json_is_said_and_a_cleared_one_is_not(self):
+        plugin = _make_plugin()
+        seen = []
+        plugin.on_state = lambda device_id, state: seen.append(state)
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b""))
+            plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b"{"))
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("homecore/devices/other/1/state", cm.output[0])
+        self.assertEqual(seen, [])
 
     def test_command_for_another_plugins_device_is_ignored(self):
         """The isolation property, which the SDK used to violate.

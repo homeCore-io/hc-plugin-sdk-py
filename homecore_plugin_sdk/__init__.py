@@ -1886,31 +1886,13 @@ class PluginBase(ABC):
                 if device_id not in self._devices:
                     logger.debug("ignoring command for unowned device %s", device_id)
                     return
-                try:
-                    payload = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    payload = {"raw": msg.payload.decode(errors="replace")}
-                try:
-                    self.on_command(device_id, payload)
-                except Exception:  # noqa: BLE001 - one bad command must not end the loop
-                    total = self.dropped_command()
-                    logger.exception(
-                        "Plugin %s's on_command raised for a command to device %s, so the "
-                        "command was dropped (%d dropped so far); the plugin carries on "
-                        "with the next one",
-                        self.PLUGIN_ID,
-                        device_id,
-                        total,
-                    )
+                self._handle_command(device_id, msg)
                 return
 
             # State of a device owned by someone else, for cross-device
             # consumers (subscribe_state).
             if dt.kind == "state":
-                try:
-                    state = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    return
+                state = self._state_of(msg, device_id, "on_state")
                 if isinstance(state, dict):
                     try:
                         if self._on_state_takes_retain():
@@ -1926,10 +1908,7 @@ class PluginBase(ABC):
                         )
                 return
             if dt.kind == "state/partial":
-                try:
-                    patch = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    return
+                patch = self._state_of(msg, device_id, "on_state_partial")
                 if isinstance(patch, dict):
                     try:
                         self.on_state_partial(device_id, patch)
@@ -1968,6 +1947,105 @@ class PluginBase(ABC):
             and parts[4] == "cmd"
         ):
             self._handle_manage_cmd(msg)
+
+    def _handle_command(self, device_id: str, msg: Any) -> None:
+        """Hand a command for one of this plugin's devices to
+        :meth:`on_command`, or say why not. The same rules and words as the
+        Rust SDK's (``incoming.rs``, ``session.rs``)."""
+        # A command is for now: homeCore never keeps one. But a rule's MQTT
+        # step, or any other client, can publish one retained, and it was then
+        # run again at every reconnect and every start of the plugin. The
+        # broker marks only that replay as retained, never a command as it is
+        # sent, so nothing live is dropped.
+        if msg.retain:
+            logger.warning(
+                "Not running the command on %s: it is a retained message, kept by the "
+                "broker and sent again because this plugin subscribed, not a command sent "
+                "now. Whoever published it retained should clear the topic (an empty "
+                "retained message) and send commands unretained",
+                msg.topic,
+            )
+            return
+        try:
+            command = json.loads(msg.payload)
+        except ValueError as exc:
+            logger.warning(
+                "Ignoring a command on %s: the payload is not JSON (%s). The device was "
+                "not told anything; whoever sent it must send a JSON object",
+                msg.topic,
+                exc,
+            )
+            return
+        if self._stopping:
+            # What on_stop left safe stays so, and whoever sent the command
+            # hears that it was not taken.
+            logger.warning(
+                "Plugin %s did not take a command for device %s: it is stopping. homeCore "
+                "is told the command failed; send it again once the plugin is running",
+                self.PLUGIN_ID,
+                device_id,
+            )
+            self._refuse_command(
+                device_id,
+                command,
+                "stopping",
+                "The plugin is stopping and did not take this command",
+            )
+            return
+        # Read first: the handler is free to take the payload apart.
+        cid = command_id(command)
+        try:
+            self.on_command(device_id, command)
+        except Exception:  # noqa: BLE001 - one bad command must not end the loop
+            total = self.dropped_command()
+            logger.exception(
+                "Plugin %s's on_command raised for a command to device %s, so the "
+                "command was dropped (%d dropped so far) and homeCore is told it failed; "
+                "the plugin carries on with the next one",
+                self.PLUGIN_ID,
+                device_id,
+                total,
+            )
+            self._refuse_command(
+                device_id,
+                {"_hc": {"command_id": cid}},
+                "internal",
+                "The plugin failed while handling this command",
+            )
+
+    def _refuse_command(self, device_id: str, command: Any, code: str, message: str) -> None:
+        """Answer a command the plugin did not carry out. Runs in the MQTT
+        loop, which a failure to answer must not end."""
+        try:
+            self.publish_command_result(device_id, False, code, message, command=command)
+        except Exception:  # noqa: BLE001 - see above
+            logger.exception(
+                "Plugin %s could not tell homeCore that a command to device %s failed "
+                "(%s); homeCore finds out when its wait for an answer runs out",
+                self.PLUGIN_ID,
+                device_id,
+                code,
+            )
+
+    def _state_of(self, msg: Any, device_id: str, hook: str) -> Any:
+        """The state in a message on another device's state topic; None when
+        there is none to hand on."""
+        if not msg.payload:
+            logger.debug("state cleared on %s: the device is gone", msg.topic)
+            return None
+        try:
+            return json.loads(msg.payload)
+        except ValueError as exc:
+            logger.warning(
+                "Plugin %s ignored a state message for device %s on %s: the payload is "
+                "not JSON (%s). The plugin's %s is not told of it",
+                self.PLUGIN_ID,
+                device_id,
+                msg.topic,
+                exc,
+                hook,
+            )
+            return None
 
     def _publish(
         self,
@@ -2026,7 +2104,17 @@ class PluginBase(ABC):
         """Process a management command message."""
         try:
             payload = json.loads(msg.payload)
-        except (json.JSONDecodeError, ValueError):
+            if not isinstance(payload, dict):
+                raise ValueError("it is not an object")
+        except ValueError as exc:
+            # Raised further, it would leave paho's loop and end the plugin.
+            logger.warning(
+                "Plugin %s did not answer a management command on %s: the payload is not "
+                "a JSON object (%s). Whoever sent it gets no answer, so its request times out",
+                self.PLUGIN_ID,
+                msg.topic,
+                exc,
+            )
             return
         action = payload.get("action")
         request_id = payload.get("request_id")

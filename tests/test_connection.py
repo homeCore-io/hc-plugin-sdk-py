@@ -377,6 +377,7 @@ def _cmd(device_id):
     msg = MagicMock()
     msg.topic = device_topic(device_id, "cmd")
     msg.payload = b'{"on": true}'
+    msg.retain = False
     return msg
 
 
