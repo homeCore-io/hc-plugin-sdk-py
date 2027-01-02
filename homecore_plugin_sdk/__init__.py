@@ -378,6 +378,8 @@ class PluginBase(ABC):
         # stop() has begun; and it has said everything there is to say. The
         # second is set, and read on a new connection, with _publish_lock held.
         self._stopping = False
+        # Devices last said to be offline; see _say_if_brought_online.
+        self._said_offline: set[str] = set()
         self._said_goodbye = False
         self._stop_lock = threading.Lock()
         # The thread paho's loop runs on, which cannot wait for the broker.
@@ -589,6 +591,7 @@ class PluginBase(ABC):
         :param change: Optional ``_hc.change`` provenance payload.
         """
         topic = device_topic(device_id, "state")
+        self._say_if_brought_online(device_id)
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(state, change)),
@@ -614,6 +617,7 @@ class PluginBase(ABC):
         :param change: Optional ``_hc.change`` provenance payload.
         """
         topic = device_topic(device_id, "state/partial")
+        self._say_if_brought_online(device_id)
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(patch, change)),
@@ -794,10 +798,18 @@ class PluginBase(ABC):
     def publish_availability(self, device_id: str, available: bool) -> None:
         """Publish an availability heartbeat (retained, QoS 1).
 
+        homeCore takes any state published for a device as a sign of life, and
+        shows the device online from then on. So a device that is to read
+        offline with new values gets its state first and its offline after it.
+
         :param device_id: The target device.
         :param available: ``True`` for ``"online"``, ``False`` for ``"offline"``.
         """
         topic = device_topic(device_id, "availability")
+        if available:
+            self._said_offline.discard(device_id)
+        else:
+            self._said_offline.add(device_id)
         self._publish(topic, "online" if available else "offline", qos=1, retain=True)
 
     def set_alerts(self, device_id: str, alerts: list[PluginAlert]) -> None:
@@ -1036,6 +1048,20 @@ class PluginBase(ABC):
         :param path: Typically ``<config_dir>/.published-device-ids.json``.
         """
         self._devices.enable_persistence(scoped_snapshot_path(path, self.PLUGIN_ID))
+
+    def _say_if_brought_online(self, device_id: str) -> None:
+        """A state is published for a device this plugin last called offline.
+        Once for each time it went offline."""
+        if device_id not in self._said_offline:
+            return
+        self._said_offline.discard(device_id)
+        logger.debug(
+            "Plugin %s publishes a state for %s, which it last said is offline: homeCore "
+            "shows it online from here on, though the broker still keeps its offline. "
+            "Publish its availability after the state, whichever it is",
+            self.PLUGIN_ID,
+            device_id,
+        )
 
     def reconcile_devices(self, live: set[str]) -> ReconcileReport:
         """Unregister every device this plugin knows about that is not in *live*.
