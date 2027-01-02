@@ -30,103 +30,32 @@ def _pairs(messages):
     return [(h.topic, h.payload.decode()) for h in messages]
 
 
-def _retained(held):
-    return held.retain
+# ── the rules (the rest of them: test_settle.py) ───────────────────────
 
 
-# ── the rules ──────────────────────────────────────────────────────────
+def test_steps_are_made_one_to_stay_below_the_limit_before_anything_is_dropped():
+    partial = "homecore/devices/t/1/state/partial"
+    messages = [_held(EVENT, "kept")]
+    messages += [_held(partial, '{"n": %d}' % n) for n in range(3 * MAX_HELD)]
+    kept, _, dropped = keep(messages)
+    assert len(kept) <= MAX_HELD and dropped == 0
+    assert kept[0].topic == EVENT
+    assert json.loads(kept[-1].payload) == {"n": 3 * MAX_HELD - 1}
 
 
-def test_order_is_kept_and_a_retained_topic_keeps_its_latest_only():
-    kept, replaced, dropped = keep(
-        [
-            _held("s/1", "old", retain=True),
-            _held("e", "first"),
-            _held("s/2", "only", retain=True),
-            _held("s/1", "new", retain=True),
-            _held("e", "second"),
-        ],
-        _retained,
-    )
-    assert _pairs(kept) == [("e", "first"), ("s/2", "only"), ("s/1", "new"), ("e", "second")]
-    assert (replaced, dropped) == (1, 0)
-
-
-def test_no_more_than_the_limit_is_held_and_what_the_broker_keeps_goes_last():
+def test_no_more_than_the_limit_is_held_and_what_is_for_the_moment_goes_first():
     messages = [_held(f"s/{n}", "state", retain=True) for n in range(10)]
     messages += [_held("e", str(n)) for n in range(MAX_HELD)]
-    kept, replaced, dropped = keep(messages, _retained)
-    assert len(kept) == MAX_HELD and (replaced, dropped) == (0, 10)
+    kept, _, dropped = keep(messages)
+    assert len(kept) == MAX_HELD and dropped == 10
     # The ten oldest events went; every retained state stayed.
     assert _pairs(kept[:10]) == [(f"s/{n}", "state") for n in range(10)]
     assert _pairs(kept[10:12]) == [("e", "10"), ("e", "11")]
 
     # Nothing but retained topics: then the oldest of those go.
     only_retained = [_held(f"s/{n}", "state", retain=True) for n in range(MAX_HELD + 3)]
-    kept, _, dropped = keep(only_retained, _retained)
+    kept, _, dropped = keep(only_retained)
     assert dropped == 3 and kept[0].topic == "s/3" and len(kept) == MAX_HELD
-
-
-def _partial(device, patch, **more):
-    return Held(f"homecore/devices/t/{device}/state/partial", json.dumps(patch).encode(), 1, False, **more)
-
-
-def _plugin(kind, body):
-    return _held(f"homecore/plugins/plugin.t/{kind}", json.dumps(body))
-
-
-def _kept(*messages):
-    """What is sent again of *messages*, as the end of each topic and its JSON."""
-    kept, _, _ = keep(list(messages), _retained)
-    return [
-        (h.topic.removeprefix("homecore/").split("/", 2)[2], json.loads(h.payload)) for h in kept
-    ]
-
-
-def test_partial_states_add_up_and_a_whole_one_takes_their_place():
-    state = Held("homecore/devices/t/b/state", b'{"whole": true}', 1, True)
-    assert _kept(
-        _partial("a", {"on": True, "level": 3}),
-        _partial("b", {"old": 1}),
-        _partial("a", {"level": 4, "color": None}),
-        state,
-        _partial("b", {"since": 2}),
-    ) == [
-        ("a/state/partial", {"on": True, "level": 4, "color": None}),
-        ("b/state", {"whole": True}),
-        ("b/state/partial", {"since": 2}),
-    ]
-
-
-def test_what_partials_remove_adds_up_and_old_ids_are_not_put_on_newer_changes():
-    command = {"on": True, "correlation_id": "r", "_hc": {"command_id": "c", "remove": ["x", "y", "z"]}}
-    after = {"y": 1, "_hc": {"change": {"kind": "physical"}, "remove": ["on", "w"]}}
-    [(_, patch)] = _kept(_partial("a", command), _partial("a", after))
-    assert patch == {"y": 1, "_hc": {"change": {"kind": "physical"}, "remove": ["x", "z", "on", "w"]}}
-    # Alone, it is sent as it was.
-    assert _kept(_partial("a", command)) == [("a/state/partial", command)]
-
-
-def test_partials_that_do_not_add_up_are_all_sent():
-    big = "x" * (unsent_mod.limits.MAX_PUBLISH_BYTES * 2 // 3)
-    assert len(_kept(_partial("a", {"k": big}), _partial("a", {"l": big}))) == 2
-    assert len(_kept(_partial("a", [1]), _partial("a", {"n": 2}))) == 2
-
-
-def test_a_device_is_registered_once_and_before_what_it_says():
-    old, new = ({"device_id": "t.a", "name": n} for n in ("Old", "New"))
-    state = Held("homecore/devices/t/a/state", b"{}", 1, True)
-    assert _kept(_plugin("register", old), state, _plugin("register", new)) == [
-        ("register", new),
-        ("a/state", {}),
-    ]
-    gone = {"device_id": "t.a"}
-    assert _kept(
-        _plugin("register", old), _plugin("unregister", gone), _plugin("register", new)
-    ) == [("unregister", gone), ("register", new)]
-    assert _kept(
-        _plugin("state/set", {"key": "k", "old": 1}), _plugin("state/set", {"old": None})
-    ) == [("state/set", {"key": "k", "old": None})]
 
 
 class StubClient:
@@ -162,7 +91,7 @@ class StubClient:
 
 
 def test_a_message_every_connection_fails_with_is_given_up(caplog):
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()
     client.publish("poison", "x", qos=1)
     for attempt in range(1, MAX_SENDS + 1):
@@ -186,7 +115,7 @@ def test_a_message_every_connection_fails_with_is_given_up(caplog):
 def test_what_was_for_the_moment_is_not_sent_much_later(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(unsent_mod.time, "monotonic", lambda: clock[0])
-    client, unsent = StubClient(), Unsent(lambda: "plugin.t", set)
+    client, unsent = StubClient(), Unsent(lambda: "plugin.t")
 
     def publish(topic, retain=False):
         info = client.publish(topic, b"{}", qos=1, retain=retain)
@@ -200,11 +129,11 @@ def test_what_was_for_the_moment_is_not_sent_much_later(monkeypatch):
     publish("homecore/events/note")
     client.up = True
     unsent.connected(client)
-    assert [m.topic.rsplit("/", 1)[1] for m in client.held] == ["state", "register", "partial", "note"]
+    assert [m.topic.rsplit("/", 1)[1] for m in client.held] == ["register", "state", "note"]
 
 
 def test_an_acknowledged_message_does_not_count_against_a_later_one():
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()
     for _ in range(MAX_SENDS + 2):
         # Each of these is on the wire for one failed connection, then is
@@ -219,32 +148,49 @@ def test_an_acknowledged_message_does_not_count_against_a_later_one():
         client.held = []
 
 
+def test_what_comes_back_is_as_old_as_when_it_was_said(monkeypatch):
+    """A frozen link takes what is sent and says nothing for up to a minute."""
+    clock = [100.0]
+    monkeypatch.setattr(unsent_mod.time, "monotonic", lambda: clock[0])
+    topic = "homecore/devices/t/1/state/partial"
+    for noticed, told in ((3, [2, None]), (60, [None])):
+        client, unsent = StubClient(), Unsent(lambda: "plugin.t")
+        client.up = True
+        for pushed in (2, None):
+            info = client.publish(topic, json.dumps({"pushed": pushed}).encode(), qos=1)
+            unsent.published(client, info.mid)
+        clock[0] += noticed
+        client.fail_connection()
+        client.up = True
+        unsent.connected(client)
+        assert [json.loads(m.payload)["pushed"] for m in client.held] == told
+
+
 def test_an_outage_of_any_length_holds_a_bounded_number(caplog):
-    unsent = Unsent(lambda: "plugin.t", lambda: {"hb"})
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()  # never connected
+    beat = "homecore/plugins/plugin.t/heartbeat"
     with caplog.at_level(logging.ERROR, logger=unsent_mod.__name__):
         for n in range(5 * MAX_HELD):
-            client.publish("hb", str(n), qos=1)
-            unsent.published(client)
-            client.publish(STATE, str(n), qos=1, retain=True)
-            unsent.published(client)
-            client.publish("e", str(n), qos=1)
-            unsent.published(client)
+            for topic, retain in ((beat, False), (STATE, True), ("e", False)):
+                client.publish(topic, '{"n": %d}' % n, qos=1, retain=retain)
+                unsent.published(client)
             assert len(client.held) <= 2 * MAX_HELD + 2
     assert "oldest messages it was holding" in caplog.text
     unsent.connected(client)
-    pairs = [(m.topic, m.payload.decode()) for m in client.held]
-    last = str(5 * MAX_HELD - 1)
-    assert len(pairs) == MAX_HELD
-    # The latest heartbeat and state only, and the newest events, in order.
-    assert [p for p in pairs if p[0] == "hb"] == [("hb", last)]
-    assert [p for p in pairs if p[0] == STATE] == [(STATE, last)]
-    events = [int(p[1]) for p in pairs if p[0] == "e"]
-    assert events == list(range(5 * MAX_HELD - len(events), 5 * MAX_HELD))
+    said = {}
+    for m in client.held:
+        said.setdefault(m.topic, []).append(json.loads(m.payload)["n"])
+    last = 5 * MAX_HELD - 1
+    assert sum(map(len, said.values())) <= MAX_HELD
+    assert said[beat] == [last]
+    # The newest states as they were said, and the newest events, in order.
+    for topic in (STATE, "e"):
+        assert said[topic] == sorted(said[topic]) and said[topic][-1] == last
 
 
 def test_a_paho_that_cannot_give_its_messages_back_is_said_once(caplog):
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     old_paho = types.SimpleNamespace(is_connected=lambda: True)
     with caplog.at_level(logging.WARNING, logger=unsent_mod.__name__):
         unsent.connected(old_paho)
@@ -253,7 +199,7 @@ def test_a_paho_that_cannot_give_its_messages_back_is_said_once(caplog):
 
 
 def test_publishes_made_while_connecting_go_after_the_held_ones():
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()
     client.publish("e", "old", qos=1)
     client.fail_connection()
@@ -271,7 +217,7 @@ def test_publishes_made_while_connecting_go_after_the_held_ones():
 
 
 def test_a_connection_that_fails_before_it_is_accepted_loses_nothing():
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()
     unsent.opening()
     assert unsent.wait("e", "one", 1, False)
@@ -283,7 +229,7 @@ def test_a_connection_that_fails_before_it_is_accepted_loses_nothing():
 
 
 def test_what_is_kept_back_while_connecting_is_bounded(caplog):
-    unsent = Unsent(lambda: "plugin.t", set)
+    unsent = Unsent(lambda: "plugin.t")
     client = StubClient()
     unsent.opening()
     with caplog.at_level(logging.ERROR, logger=unsent_mod.__name__):
@@ -362,7 +308,8 @@ def test_what_a_failed_connection_took_is_sent_first_on_the_next(running):
 
     broker.wait_for(lambda: (STATE, '{"fresh": 2}') in broker.messages(2))
     assert broker.messages(2) == [
-        # The first state is gone: the broker keeps only the latest.
+        # Each step of a device's state, in the order it was said.
+        (STATE, '{"n": 1}'),
         (EVENT, '{"n": 1}'),
         (STATE, '{"n": 2}'),
         (EVENT, '{"n": 2}'),
@@ -372,7 +319,7 @@ def test_what_a_failed_connection_took_is_sent_first_on_the_next(running):
     # Each once: paho does not send them a second time itself.
     plugin.publish_event("note", {"n": 3})
     broker.wait_for(lambda: (EVENT, '{"n": 3}') in broker.messages(2))
-    assert len(broker.messages(2)) == 5
+    assert len(broker.messages(2)) == 6
 
 
 def test_a_message_the_broker_hangs_up_on_stops_being_sent(running):
@@ -641,8 +588,33 @@ def test_a_plugins_loop_goes_on_while_the_broker_is_away(running):
     broker.away = False
     broker.wait_for(lambda: (STATE, json_fresh(2)) in broker.messages(2))
     held = [(t, json.loads(p)) for t, p in broker.messages(2)]
-    assert held == [
-        ("homecore/devices/t/3/state", {"tick": last}),
-        ("homecore/devices/t/2/state/partial", {"odd": last, "even": last - 1}),
-        (STATE, {"fresh": 2}),
-    ]
+    assert len(held) <= 2 * MAX_HELD + 1
+    assert held[-1] == (STATE, {"fresh": 2})
+    # The newest as it was said, and all before as what it comes to.
+    ticks = [body["tick"] for topic, body in held if topic.endswith("/3/state")]
+    assert ticks == list(range(ticks[0], last + 1))
+    assert {k: v for topic, body in held if "/2/" in topic for k, v in body.items()} == {
+        "odd": last, "even": last - 1,
+    }
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_a_press_while_the_connection_is_out_is_told(running, frozen):
+    """A button press is an attribute set and cleared at once. Made one, every
+    press in a connection lost for half a second was lost."""
+    plugin, broker = running
+    if frozen:
+        broker.acks = False
+    else:
+        broker.away = True
+        broker.hang_up()
+        broker.wait_for(lambda: not plugin._client.is_connected())
+    steps = [{"pushed": 2}, {"pushed": None}, {"wet": True}, {"wet": False}]
+    for step in steps:
+        plugin.publish_state_partial("t.2", step)
+    broker.away, broker.acks = False, True
+    if frozen:
+        broker.hang_up()
+    broker.wait_for(lambda: (STATE, json_fresh(2)) in broker.messages(2))
+    told = [json.loads(p) for t, p in broker.messages(2) if t.endswith("/2/state/partial")]
+    assert told == steps

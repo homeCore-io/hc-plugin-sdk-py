@@ -15,23 +15,16 @@ itself it does that in a way a plugin cannot live with:
 :class:`Unsent` takes the messages back from paho (``drop_out_messages``)
 when the broker has accepted a connection, before anything else is
 published on it, and publishes them again under the Rust SDK's rules
-(``core/sdk/rust/src/unsent.rs`` and ``outbox.rs``):
+(``core/sdk/rust/src/outbox.rs``):
 
 - **Order is kept**: oldest first, and before anything newer.
-- **A topic whose latest message is all that counts keeps only that one**:
-  a retained topic, and the heartbeat, which is the plugin's whole standing
-  each time.
-- **Partial states of a device add up** to one with the newest value of each
-  attribute, and a whole state takes the place of the partials before it. So
-  does the plugin's learned state. Of a device's registrations the newest
-  counts, in the place of the first.
-- **What is for the moment** (a command's result, an event, an answer) is not
-  sent once it is older than :data:`MOMENT`: a button press from ten minutes
-  ago would run its rule now.
+- **What a device said in the last 30 seconds is sent as it was said**, step by
+  step, and what is older as what it comes to: see :mod:`.settle`. The age
+  counts from when the plugin said it, not from when the failure was noticed.
 - **Nothing is retried for ever.** A message that was on the wire for
   :data:`MAX_SENDS` connections that then failed is dropped as the likely
-  cause, and no more than :data:`MAX_HELD` are held: beyond that the oldest
-  the broker does not keep go first, then the oldest. Each is logged.
+  cause, and no more than :data:`MAX_HELD` are held: to stay below it, steps
+  are made one before their time, and only then are any dropped.
 
 Messages paho never held are not covered: QoS 0 (the forwarded log lines),
 which paho drops while there is no connection.
@@ -50,14 +43,12 @@ requires it.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
-from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from . import limits
+from .settle import FOR_THE_MOMENT, MOMENT, Held, kind_of, settle
 
 logger = logging.getLogger(__name__)
 
@@ -69,153 +60,38 @@ MAX_SENDS = 3
 #: The most messages held for the next connection.
 MAX_HELD = 1024
 
-#: How many seconds something that is for the moment is worth sending: as long
-#: as homeCore waits, at most, for a command to be confirmed.
-MOMENT = 30.0
 
-_PARTIAL = "/state/partial"
-
-
-@dataclass
-class Held:
-    """A publish waiting for the next connection."""
-
-    topic: str
-    payload: bytes
-    qos: int
-    retain: bool
-    #: Connections this was on the wire for, unacknowledged, when they failed.
-    sent: int = 0
-    #: When it was made (``time.monotonic``).
-    made: float = field(default_factory=time.monotonic)
-
-
-def _plugin_topic(topic: str) -> str:
-    """The end of one of the plugin's own topics (``register``), or ``""``."""
-    if not topic.startswith("homecore/plugins/"):
-        return ""
-    return topic[len("homecore/plugins/"):].partition("/")[2]
-
-
-def _adds_up(held: Held) -> bool:
-    if held.retain:
-        return False
-    if held.topic.startswith("homecore/devices/") and held.topic.endswith(_PARTIAL):
-        return True
-    return _plugin_topic(held.topic) == "state/set"
-
-
-def for_the_moment(held: Held) -> bool:
-    """Whether *held* says what is happening now, and nothing later."""
-    lasting = ("heartbeat", "register", "unregister", "state/set")
-    return not held.retain and not _adds_up(held) and _plugin_topic(held.topic) not in lasting
-
-
-def _object(payload: bytes) -> dict | None:
-    try:
-        value = json.loads(payload)
-    except ValueError:
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _removals(patch: dict) -> list[str]:
-    hc = patch.get("_hc")
-    names = hc.get("remove") if isinstance(hc, dict) else None
-    return [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
-
-
-def _add_up(before: Held, after: Held) -> Held | None:
-    """One patch that says what *before* and then *after* say, or ``None``
-    when they are not both JSON objects or would be too large as one.
-
-    Who was behind it is as the newest says; the ids of a command that an
-    older one answered are not put on a newer change."""
-    old, new = _object(before.payload), _object(after.payload)
-    if old is None or new is None:
-        return None
-    gone = _removals(new)
-    removed = _removals(old) + [n for n in gone if n not in _removals(old)]
-    whole = {k: v for k, v in old.items() if k not in ("_hc", "correlation_id", *gone)}
-    whole.update(new)
-    removed = [n for n in removed if n not in whole]
-    if removed:
-        whole["_hc"] = {**(whole.get("_hc") or {}), "remove": removed}
-    payload = json.dumps(whole).encode("utf-8")
-    if not limits.fits(after.topic, payload):
-        return None
-    return replace(after, payload=payload, sent=max(before.sent, after.sent))
-
-
-def add_up(messages: list[Held]) -> list[Held]:
-    """*messages* (oldest first) with partial states and learned state added
-    up, and one registration for each device."""
-    out: dict[int, Held] = {}
-    places: dict[str, int] = {}
-    for at, held in enumerate(messages):
-        if held.retain and held.topic.startswith("homecore/devices/") and held.topic.endswith("/state"):
-            # The whole state: what the partials before it said is in it.
-            out.pop(places.pop(held.topic + "/partial", -1), None)
-        elif _adds_up(held):
-            before = places.get(held.topic)
-            whole = _add_up(out[before], held) if before is not None else None
-            if whole is not None:
-                del out[before]
-                held = whole
-            places[held.topic] = at
-        elif (kind := _plugin_topic(held.topic)) in ("register", "unregister") and not held.retain:
-            device = (_object(held.payload) or {}).get("device_id")
-            if kind == "register" and f"register {device}" in places:
-                # Before what the device says, as the first was.
-                at = places[f"register {device}"]
-            elif kind == "unregister":
-                out.pop(places.pop(f"register {device}", -1), None)
-                out.pop(places.get(f"unregister {device}", -1), None)
-            if isinstance(device, str):
-                places[f"{kind} {device}"] = at
-        out[at] = held
-    return [out[at] for at in sorted(out)]
-
-
-def keep(
-    messages: list[Held], latest_only: Callable[[Held], bool]
-) -> tuple[list[Held], int, int]:
-    """What of *messages* (oldest first) is sent again: the kept ones in
-    order, how many were replaced by a newer message on the same topic, and
-    how many were dropped to stay within :data:`MAX_HELD`."""
-    made = len(messages)
-    messages = add_up(messages)
-    seen: set[str] = set()
-    newest_first: list[Held] = []
-    for held in reversed(messages):
-        if latest_only(held):
-            if held.topic in seen:
-                continue
-            seen.add(held.topic)
-        newest_first.append(held)
-    kept = newest_first[::-1]
-    replaced = made - len(kept)
+def keep(messages: list[Held], now: float | None = None) -> tuple[list[Held], int, int]:
+    """What of *messages* (oldest first) is sent again (:func:`settle`), how
+    many were for a moment now past, and how many were dropped to stay within
+    :data:`MAX_HELD`. Steps are made one before their time first."""
+    now = time.monotonic() if now is None else now
+    kept, late = settle(messages, now)
+    past = 0
+    while len(kept) > MAX_HELD and past < len(messages):
+        # Some more than needed, or the next message needs it again.
+        past = max(past * 2, len(kept) - MAX_HELD * 7 // 8)
+        kept, late = settle(messages, now, past)
 
     over = len(kept) - MAX_HELD
     dropped = max(over, 0)
     if over > 0:
-        # The oldest the broker does not keep first, then the oldest.
+        # The oldest that is for the moment first, then the oldest.
         trimmed: list[Held] = []
         for held in kept:
-            if over > 0 and not held.retain:
+            if over > 0 and kind_of(held) == FOR_THE_MOMENT:
                 over -= 1
                 continue
             trimmed.append(held)
         kept = trimmed[over:]
-    return kept, replaced, dropped
+    return kept, late, dropped
 
 
 class Unsent:
     """Sends what a failed connection left behind, once per connection."""
 
-    def __init__(self, plugin_id_of: Callable[[], str], latest_only_topics: Callable[[], set[str]]) -> None:
+    def __init__(self, plugin_id_of: Callable[[], str]) -> None:
         self._plugin_id_of = plugin_id_of
-        self._latest_only_topics = latest_only_topics
         self._lock = threading.Lock()
         # paho message id → failed connections it was on the wire for, for
         # the messages sent again. Forgotten when the broker acknowledges.
@@ -251,10 +127,7 @@ class Unsent:
             body = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
             self._waiting.append(Held(topic, body, qos, retain))
             if len(self._waiting) > 2 * MAX_HELD:
-                latest_topics = self._latest_only_topics()
-                self._waiting, _, dropped = keep(
-                    self._waiting, lambda held: held.retain or held.topic in latest_topics
-                )
+                self._waiting, _, dropped = keep(self._waiting)
         if dropped:
             logger.error(
                 "Plugin %s dropped the %d oldest messages it was keeping back while its "
@@ -341,7 +214,6 @@ class Unsent:
 
         messages: list[Held] = []
         now = time.monotonic()
-        late = 0
         for m in taken:
             # paho marks a message as a duplicate when it was on the wire,
             # unacknowledged, as the connection failed.
@@ -361,10 +233,8 @@ class Unsent:
             held = Held(
                 m.topic, bytes(m.payload), m.qos, m.retain, sent, times.get(m.mid, now)
             )
-            if now - held.made > MOMENT and for_the_moment(held):
-                late += 1
-                continue
             messages.append(held)
+        kept, late, dropped = keep(messages, now)
         if late:
             logger.debug(
                 "Plugin %s does not send %d command results, events or answers it could "
@@ -374,10 +244,6 @@ class Unsent:
                 MOMENT,
             )
 
-        latest_topics = self._latest_only_topics()
-        kept, replaced, dropped = keep(
-            messages, lambda held: held.retain or held.topic in latest_topics
-        )
         if dropped:
             logger.error(
                 "Plugin %s dropped the %d oldest messages it was holding for its next "
@@ -392,20 +258,16 @@ class Unsent:
             logger.warning(
                 "Plugin %s's last connection failed with %d messages not sent or not "
                 "acknowledged. It is connected again and sends %d of them now, oldest "
-                "first, before anything newer (replaced by a newer message on the same "
-                "topic: %d)",
+                "first, before anything newer. The others are in those, or no longer count",
                 plugin_id,
                 len(taken),
                 len(kept),
-                replaced,
             )
         else:
             logger.debug(
-                "Plugin %s has no connection and holds %d messages for the next one "
-                "(replaced by a newer message on the same topic: %d)",
+                "Plugin %s has no connection and holds %d messages for the next one",
                 plugin_id,
                 len(kept),
-                replaced,
             )
 
         resent: dict[int, int] = {}

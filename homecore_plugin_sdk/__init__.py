@@ -487,10 +487,7 @@ class PluginBase(ABC):
         # Held while a message is handed to paho, so that on a new connection
         # what the last one failed with goes out before anything newer.
         self._publish_lock = threading.RLock()
-        self._unsent = Unsent(
-            lambda: self.PLUGIN_ID,
-            lambda: {f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"},
-        )
+        self._unsent = Unsent(lambda: self.PLUGIN_ID)
         # Whether the last heartbeat was too large to carry its notices.
         self._heartbeat_too_large = False
         # Whether a heartbeat has been made since the broker last accepted a
@@ -2173,7 +2170,10 @@ class PluginBase(ABC):
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, self._stop_from_signal)
 
-        client.connect(self.broker_host, self.broker_port, keepalive=60)
+        # A dead connection is noticed within twice this. Longer than the 30 s
+        # something is news for, and a link that came back on the same connection
+        # would deliver a press from a minute ago.
+        client.connect(self.broker_host, self.broker_port, keepalive=15)
         logger.info(
             "Plugin %s starting its event loop: connecting to homeCore's broker at %s:%s "
             "and handling its messages",
