@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -449,3 +450,23 @@ def test_a_command_is_given_without_homecores_own_keys() -> None:
     assert command_fields(None) == {}
     assert command_fields([1]) == {}
     assert COMMAND_METADATA_KEYS == ("_hc", "correlation_id")
+
+
+def test_diagnostics_json_has_no_form_for_do_not_end_the_heartbeats(caplog):
+    """The heartbeat thread ended on the first one: the plugin ran on, and
+    homeCore counted it as stopped."""
+    plugin = Plugin()
+    plugin._client = MagicMock()
+    plugin.set_diagnostic("since", object())
+    plugin.enable_management(interval_secs=0.02)
+    beats = lambda: [  # noqa: E731
+        c for c in plugin._client.publish.call_args_list if c[0][0].endswith("/heartbeat")
+    ]
+    deadline = time.monotonic() + 5
+    while len(beats()) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    sent, alive = len(beats()), plugin._heartbeat_thread.is_alive()
+    plugin.stop()
+    assert sent >= 3 and alive
+    assert "diagnostics" not in _heartbeat(plugin._client)
+    assert "could not be written as JSON" in caplog.text

@@ -418,6 +418,7 @@ class ManagedEveryTime(Plugin):
 @pytest.mark.parametrize("kind", [ManagedOnce, ManagedEveryTime])
 def test_a_heartbeat_goes_out_straight_after_a_reconnect_and_only_one(monkeypatch, kind):
     monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECT_DELAY", (0.05, 0.05))
+    monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECTED_BEAT_SECS", 3600)
     broker = FakeBroker()
     plugin = kind(broker.port)
     thread = threading.Thread(target=plugin.run, daemon=True, name="plugin-under-test")
@@ -439,6 +440,33 @@ def test_a_heartbeat_goes_out_straight_after_a_reconnect_and_only_one(monkeypatc
         thread.join(timeout=5)
         broker.close()
     assert not thread.is_alive(), "run() did not end after stop()"
+
+
+def test_a_second_heartbeat_follows_a_reconnect_but_not_the_first_connect(monkeypatch):
+    """The broker can say "offline" for the plugin after the one sent at once,
+    and homeCore then held it stopped until the next regular heartbeat."""
+    monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECT_DELAY", (0.05, 0.05))
+    monkeypatch.setattr(homecore_plugin_sdk, "_RECONNECTED_BEAT_SECS", 0.2, raising=False)
+    broker = FakeBroker()
+    plugin = ManagedOnce(broker.port)
+    thread = threading.Thread(target=plugin.run, daemon=True)
+    thread.start()
+
+    def beats(connection):
+        return [t for t, _ in broker.messages(connection)].count(HEARTBEAT)
+
+    try:
+        broker.wait_for(lambda: beats(1) == 1)
+        time.sleep(0.5)
+        assert beats(1) == 1
+        broker.hang_up()
+        broker.wait_for(lambda: beats(2) == 2)
+        time.sleep(0.5)
+        assert beats(2) == 2
+    finally:
+        plugin.stop()
+        thread.join(timeout=5)
+        broker.close()
 
 
 # ── one thread writes ──────────────────────────────────────────────────
