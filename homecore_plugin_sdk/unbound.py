@@ -56,6 +56,13 @@ def _say_once(why: str) -> None:
     )
 
 
+def unacknowledged(client: Any) -> int:
+    """How many QoS 1 messages *client* has still to send or to hear about
+    from the broker. paho has no name of its own for it; one that no longer
+    keeps them where it did counts as having none."""
+    return len(getattr(client, "_out_messages", ()))
+
+
 def client_class(mqtt: Any) -> Any:
     """``mqtt.Client``, or a subclass of it that connects without the bind."""
     base = getattr(mqtt, "Client", None)

@@ -177,6 +177,15 @@ _REFUSED_RECONNECT_DELAY = (
 #: The most of an exception's message a management error reply carries.
 _MAX_ERROR_DETAIL = 500
 
+#: How long a plugin's own on_stop may take, as in the other SDKs: homeCore
+#: kills a plugin 2 seconds after asking it to stop, and the goodbye still has
+#: to go out.
+_ON_STOP_LIMIT_SECS = 1.0
+
+#: And how long the stop waits for the broker to acknowledge the goodbye
+#: before it disconnects, as in the Node.js SDK.
+_GOODBYE_LIMIT_SECS = 0.7
+
 #: How much of a forwarded log line's message is kept when the whole line is
 #: too large to send.
 _CUT_LOG_MESSAGE_CHARS = 4000
@@ -340,18 +349,22 @@ class PluginBase(ABC):
         # persistence is enabled — survives a restart so reconcile_devices can
         # tell what has since disappeared.
         self._devices = DeviceTracker(on_change=self._on_devices_changed)
+        # stop() has begun; and it has said everything there is to say. The
+        # second is set, and read on a new connection, with _publish_lock held.
         self._stopping = False
+        self._said_goodbye = False
+        self._stop_lock = threading.Lock()
+        # The thread paho's loop runs on, which cannot wait for the broker.
+        self._loop_thread: threading.Thread | None = None
         # The heartbeat owed for a burst of device changes: its timer, when
         # the burst began and when the beat is due (time.monotonic()).
-        # Reentrant, because stop() runs from a signal handler on whatever
-        # the main thread was doing, which may be holding it.
         self._device_beat_lock = threading.RLock()
         self._device_beat_timer: threading.Timer | None = None
         self._device_beat_first: float | None = None
         self._device_beat_due: float = 0.0
         # Held while a heartbeat is made and handed over, so that once
         # stop() has begun the only one that follows is the stopping one.
-        # Reentrant for the same reason as above.
+        # Reentrant: making one can clear a notice, which sends another.
         self._beat_lock = threading.RLock()
 
         # The alerts last published, by topic, so a reconnect can say them
@@ -1443,7 +1456,9 @@ class PluginBase(ABC):
         """Called once when the plugin is stopping, before it says goodbye.
 
         Leave what you control safe here (turn off a heater you were running,
-        close a session). Your devices are marked offline after this returns.
+        close a session). It gets 1 second, since homeCore kills a plugin 2
+        seconds after asking it to stop, and runs on a thread of its own.
+        Your devices are marked offline after it returns.
         """
 
     def stop(self) -> None:
@@ -1453,11 +1468,14 @@ class PluginBase(ABC):
         Called on SIGTERM (how homeCore and a plugin runtime stop a plugin) and
         on Ctrl-C, so a stopped plugin's devices read offline at once rather
         than showing their last state as if nothing had happened. Safe to call
-        more than once.
+        more than once, and from any thread. Commands that arrive from here on
+        are not handed to the plugin but answered as failed, code
+        ``stopping``.
         """
-        if self._stopping:
-            return
-        self._stopping = True
+        with self._stop_lock:
+            if self._stopping:
+                return
+            self._stopping = True
         self._heartbeat_stop.set()
         # Before anything is marked offline: waits for an extra heartbeat
         # being sent right now, and stops one that is still owed.
@@ -1465,14 +1483,7 @@ class PluginBase(ABC):
         # First of all that is said: homeCore then takes the goodbyes below
         # as this copy's, not the plugin's, when another copy still runs.
         self._publish_stopping_heartbeat()
-        try:
-            self.on_stop()
-        except Exception:  # noqa: BLE001 - stopping must not fail on a hook
-            logger.exception(
-                "Plugin %s's own on_stop hook raised while the plugin was stopping; "
-                "it stops anyway, marking its devices offline",
-                self.PLUGIN_ID,
-            )
+        self._run_on_stop()
         for device_id in sorted(self._devices.snapshot()):
             self.publish_availability(device_id, False)
         self.publish_plugin_status("offline")
@@ -1482,13 +1493,80 @@ class PluginBase(ABC):
             self.PLUGIN_ID,
             len(self._devices),
         )
-        if self._client is not None:
-            # Stopped while a connection was being made: the goodbyes above
-            # were kept back for it, and go to paho now.
-            with self._publish_lock:
-                self._unsent.release(self._client)
-            # Queued after the messages above, so they go out first.
-            self._client.disconnect()
+        client = self._client
+        if client is None:
+            return
+        # Stopped while a connection was being made: the goodbyes above were
+        # kept back for it, and go to paho now.
+        with self._publish_lock:
+            self._unsent.release(client)
+            self._said_goodbye = True
+        if threading.current_thread() is self._loop_thread:
+            # The loop has to go on for the answers to arrive.
+            self._end_soon(client)
+        else:
+            self._end(client)
+
+    def _end(self, client: Any) -> None:
+        """Disconnect once the broker has the goodbye, or has had
+        ``_GOODBYE_LIMIT_SECS`` to take it. paho has only 20 messages on the
+        way at a time and a DISCONNECT does not wait for the rest, so sent at
+        once it left every device from about the twentieth on reading
+        online."""
+        deadline = time.monotonic() + _GOODBYE_LIMIT_SECS
+        while client.is_connected() and unbound.unacknowledged(client):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Plugin %s disconnects without the broker having acknowledged its last "
+                    "messages within %g s: some of its devices may keep reading online "
+                    "until homeCore hears the plugin is offline",
+                    self.PLUGIN_ID,
+                    _GOODBYE_LIMIT_SECS,
+                )
+                break
+            time.sleep(0.005)
+        client.disconnect()
+
+    def _end_soon(self, client: Any) -> None:
+        """:meth:`_end` for the loop's own thread."""
+        threading.Thread(
+            target=self._end, args=(client,), daemon=True, name=f"{self.PLUGIN_ID}-stop"
+        ).start()
+
+    def _run_on_stop(self) -> None:
+        """The plugin's :meth:`on_stop`, for no longer than it may take: one
+        that hangs must not take the goodbye with it."""
+
+        def run() -> None:
+            try:
+                self.on_stop()
+            except BaseException:  # noqa: BLE001 - stopping must not fail on a hook
+                logger.exception(
+                    "Plugin %s's own on_stop hook raised while the plugin was stopping; "
+                    "it stops anyway, marking its devices offline",
+                    self.PLUGIN_ID,
+                )
+
+        hook = threading.Thread(target=run, daemon=True, name=f"{self.PLUGIN_ID}-on-stop")
+        hook.start()
+        hook.join(_ON_STOP_LIMIT_SECS)
+        if hook.is_alive():
+            logger.warning(
+                "Plugin %s's own on_stop hook ran past its %g s limit; marking its devices "
+                "offline and stopping without waiting for it, as homeCore kills a plugin "
+                "2 s after asking it to stop",
+                self.PLUGIN_ID,
+                _ON_STOP_LIMIT_SECS,
+            )
+
+    def _stop_from_signal(self, _sig: Any, _frame: Any) -> None:
+        """SIGTERM. The handler runs on the main thread between any two steps
+        of what it was doing, a lock held included, and the stop needs those
+        locks: run here, it could wait for itself for ever. So it has a
+        thread of its own, and the main thread goes on."""
+        threading.Thread(
+            target=self.stop, daemon=True, name=f"{self.PLUGIN_ID}-stop"
+        ).start()
 
     def on_action(
         self,
@@ -1715,6 +1793,15 @@ class PluginBase(ABC):
                 # what the last one failed with, oldest first.
                 with self._publish_lock:
                     self._unsent.connected(c)
+                    if self._stopping:
+                        # Asked to stop while this connection was being made.
+                        # What the goodbye said so far has just gone out; the
+                        # rest follows from stop(), which then disconnects.
+                        # If it already has, paho connected all the same and
+                        # would run on.
+                        if self._said_goodbye:
+                            self._end_soon(c)
+                        return
                 logger.info(
                     "Plugin %s connected to homeCore's broker at %s:%s; subscribing to "
                     "its topics again and republishing its alerts and capabilities",
@@ -1850,7 +1937,7 @@ class PluginBase(ABC):
         # with its last state. Signal handlers can only be set from the main
         # thread; a plugin run from another thread calls stop() itself.
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, lambda _sig, _frame: self.stop())
+            signal.signal(signal.SIGTERM, self._stop_from_signal)
 
         client.connect(self.broker_host, self.broker_port, keepalive=60)
         logger.info(
@@ -1860,11 +1947,13 @@ class PluginBase(ABC):
             self.broker_host,
             self.broker_port,
         )
+        self._loop_thread = threading.current_thread()
         try:
             client.loop_forever()
         except KeyboardInterrupt:
-            self.stop()
-            # Let the goodbye messages and DISCONNECT go out.
+            # On a thread of its own, as for SIGTERM, while the loop goes on
+            # and lets the goodbye and the DISCONNECT out.
+            self._stop_from_signal(None, None)
             client.loop_forever()
 
     # ------------------------------------------------------------------

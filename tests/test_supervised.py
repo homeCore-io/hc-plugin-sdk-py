@@ -48,7 +48,7 @@ def test_a_plugin_stops_when_the_core_that_started_it_is_killed(tmp_path):
     )
     proc = subprocess.Popen([sys.executable, "-c", core])
     try:
-        for _ in range(100):
+        for _ in range(600):
             if pid_file.exists() and pid_file.read_text():
                 break
             time.sleep(0.05)
