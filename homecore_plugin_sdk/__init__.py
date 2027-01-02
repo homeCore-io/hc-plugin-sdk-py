@@ -149,7 +149,7 @@ TIME_ZONE_TOPIC = "homecore/system/tz"
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.21"
+SDK_VERSION = "0.6.0"
 
 # After the set of registered devices changes, a heartbeat goes out this long
 # after the last change of a burst, so homeCore's count of the plugin's
