@@ -38,6 +38,13 @@ def names(folder):
     return sorted(os.listdir(folder))
 
 
+@pytest.fixture
+def patient(monkeypatch):
+    """Wait longer than the other side can take however busy the machine is:
+    for the tests in which it is at work and has to be waited for."""
+    monkeypatch.setattr(config_file, "WAIT", 60.0)
+
+
 def test_the_module_is_exported():
     assert homecore_plugin_sdk.config_file is config_file
     assert "config_file" in homecore_plugin_sdk.__all__
@@ -62,7 +69,7 @@ def test_the_lock_is_a_file_with_the_holders_line_deleted_on_release(tmp_path):
     held.release()  # a second release is nothing
 
 
-def test_an_edit_waits_for_the_one_homecore_is_making(tmp_path):
+def test_an_edit_waits_for_the_one_homecore_is_making(tmp_path, patient):
     path = tmp_path / "config.toml"
     path.write_text('level = "info"\nsetpoint = 20\n')
     take_by_hand(path, "pid=1 at_ms=1 id=00000000000000aa\n")
@@ -85,7 +92,7 @@ def test_an_edit_waits_for_the_one_homecore_is_making(tmp_path):
     assert "setpoint = 22" in text
 
 
-def test_edits_made_at_once_all_land(tmp_path):
+def test_edits_made_at_once_all_land(tmp_path, patient):
     # Few of them: each write is synced to disk, and on a busy disk a long
     # queue of them outlasts the two-second wait.
     path = tmp_path / "config.toml"
@@ -152,7 +159,7 @@ def test_a_lock_dated_far_ahead_is_stale_and_a_recent_one_is_not(tmp_path):
     assert not lock(path).held
 
 
-def test_waiters_at_a_dead_lock_take_it_one_at_a_time(tmp_path):
+def test_waiters_at_a_dead_lock_take_it_one_at_a_time(tmp_path, patient):
     path = tmp_path / "config.toml"
     path.write_text("")
     take_by_hand(path, "pid=999999 at_ms=1 id=00000000000000ee\n")
@@ -294,7 +301,7 @@ for (let i = 0; i < n; i++) {
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="no node on this machine")
-def test_another_process_in_another_language_shares_the_lock(tmp_path):
+def test_another_process_in_another_language_shares_the_lock(tmp_path, patient):
     """The lock has to hold between processes and between languages: this
     side waits while a Node.js process holds it, and then both count up in
     one file, each under the lock; no count is lost."""

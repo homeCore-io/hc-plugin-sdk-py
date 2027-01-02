@@ -49,6 +49,8 @@ class FakeBroker:
         #: Cleared, a CONNECT is read but not answered until it is set.
         self.accept = threading.Event()
         self.accept.set()
+        #: Set, every new connection is closed at once: the broker is away.
+        self.away = False
         self.connections = 0
         self.wills: list[Will | None] = []
         self.published: list[Published] = []
@@ -62,6 +64,21 @@ class FakeBroker:
             conn, self._conn = self._conn, None
         if conn is not None:
             _close(conn)
+
+    def send(self, topic: str, payload: bytes, retain: bool = False) -> None:
+        """Hand the client a message, at QoS 0."""
+        name = topic.encode()
+        body = len(name).to_bytes(2, "big") + name + payload
+        size, head = len(body), bytes([0x31 if retain else 0x30])
+        while True:
+            size, low = size >> 7, size & 0x7F
+            head += bytes([low | (0x80 if size else 0)])
+            if not size:
+                break
+        with self._lock:
+            conn = self._conn
+        assert conn is not None, "no client is connected"
+        conn.sendall(head + body)
 
     def close(self) -> None:
         self._closed = True
@@ -97,6 +114,9 @@ class FakeBroker:
                 conn, _ = self._server.accept()
             except OSError:
                 return
+            if self.away:
+                _close(conn)
+                continue
             threading.Thread(
                 target=self._serve, args=(conn,), daemon=True, name="fake-broker-conn"
             ).start()

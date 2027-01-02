@@ -15,19 +15,19 @@ itself it does that in a way a plugin cannot live with:
 :class:`Unsent` takes the messages back from paho (``drop_out_messages``)
 when the broker has accepted a connection, before anything else is
 published on it, and publishes them again under the Rust SDK's rules
-(``core/sdk/rust/src/unsent.rs``):
+(``core/sdk/rust/src/outbox.rs``):
 
 - **Order is kept**: oldest first, and before anything newer.
-- **A topic whose latest message is all that counts keeps only that one**:
-  a retained topic, and the heartbeat, which is the plugin's whole standing
-  each time.
+- **What a device said in the last 30 seconds is sent as it was said**, step by
+  step, and what is older as what it comes to: see :mod:`.settle`. The age
+  counts from when the plugin said it, not from when the failure was noticed.
 - **Nothing is retried for ever.** A message that was on the wire for
   :data:`MAX_SENDS` connections that then failed is dropped as the likely
-  cause, and no more than :data:`MAX_HELD` are held: beyond that the oldest
-  the broker does not keep go first, then the oldest. Each is logged.
+  cause, and no more than :data:`MAX_HELD` are held: to stay below it, steps
+  are made one before their time, and only then are any dropped.
 
-Messages paho never held are not covered: QoS 0 (the forwarded log lines),
-which paho drops while there is no connection.
+paho drops QoS 0 messages while there is no connection: the forwarded log
+lines. :class:`HeldLines` keeps the newest of those.
 
 **While a connection is being made** paho would put a publish on the wire as
 soon as it has a socket, before the broker has accepted the login and so
@@ -45,8 +45,11 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+import time
+from collections import deque
 from typing import Any, Callable
+
+from .settle import FOR_THE_MOMENT, MOMENT, Held, kind_of, settle
 
 logger = logging.getLogger(__name__)
 
@@ -58,60 +61,47 @@ MAX_SENDS = 3
 #: The most messages held for the next connection.
 MAX_HELD = 1024
 
-
-@dataclass
-class Held:
-    """A publish waiting for the next connection."""
-
-    topic: str
-    payload: bytes
-    qos: int
-    retain: bool
-    #: Connections this was on the wire for, unacknowledged, when they failed.
-    sent: int = 0
+#: The most log lines held for the next connection.
+MAX_LINES = 200
 
 
-def keep(
-    messages: list[Held], latest_only: Callable[[Held], bool]
-) -> tuple[list[Held], int, int]:
-    """What of *messages* (oldest first) is sent again: the kept ones in
-    order, how many were replaced by a newer message on the same topic, and
-    how many were dropped to stay within :data:`MAX_HELD`."""
-    seen: set[str] = set()
-    newest_first: list[Held] = []
-    for held in reversed(messages):
-        if latest_only(held):
-            if held.topic in seen:
-                continue
-            seen.add(held.topic)
-        newest_first.append(held)
-    kept = newest_first[::-1]
-    replaced = len(messages) - len(kept)
+def keep(messages: list[Held], now: float | None = None) -> tuple[list[Held], int, int]:
+    """What of *messages* (oldest first) is sent again (:func:`settle`), how
+    many were for a moment now past, and how many were dropped to stay within
+    :data:`MAX_HELD`. Steps are made one before their time first."""
+    now = time.monotonic() if now is None else now
+    kept, late = settle(messages, now)
+    past = 0
+    while len(kept) > MAX_HELD and past < len(messages):
+        # Some more than needed, or the next message needs it again.
+        past = max(past * 2, len(kept) - MAX_HELD * 7 // 8)
+        kept, late = settle(messages, now, past)
 
     over = len(kept) - MAX_HELD
     dropped = max(over, 0)
     if over > 0:
-        # The oldest the broker does not keep first, then the oldest.
+        # The oldest that is for the moment first, then the oldest.
         trimmed: list[Held] = []
         for held in kept:
-            if over > 0 and not held.retain:
+            if over > 0 and kind_of(held) == FOR_THE_MOMENT:
                 over -= 1
                 continue
             trimmed.append(held)
         kept = trimmed[over:]
-    return kept, replaced, dropped
+    return kept, late, dropped
 
 
 class Unsent:
     """Sends what a failed connection left behind, once per connection."""
 
-    def __init__(self, plugin_id_of: Callable[[], str], latest_only_topics: Callable[[], set[str]]) -> None:
+    def __init__(self, plugin_id_of: Callable[[], str]) -> None:
         self._plugin_id_of = plugin_id_of
-        self._latest_only_topics = latest_only_topics
         self._lock = threading.Lock()
         # paho message id → failed connections it was on the wire for, for
         # the messages sent again. Forgotten when the broker acknowledges.
         self._sent: dict[int, int] = {}
+        # paho message id → when it was made, until it is acknowledged.
+        self._made: dict[int, float] = {}
         # Publishes made since the held ones were last gone through, while
         # there was no connection.
         self._since = 0
@@ -141,10 +131,7 @@ class Unsent:
             body = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
             self._waiting.append(Held(topic, body, qos, retain))
             if len(self._waiting) > 2 * MAX_HELD:
-                latest_topics = self._latest_only_topics()
-                self._waiting, _, dropped = keep(
-                    self._waiting, lambda held: held.retain or held.topic in latest_topics
-                )
+                self._waiting, _, dropped = keep(self._waiting)
         if dropped:
             logger.error(
                 "Plugin %s dropped the %d oldest messages it was keeping back while its "
@@ -172,13 +159,14 @@ class Unsent:
             len(waiting),
         )
         for held in waiting:
-            client.publish(held.topic, held.payload, qos=held.qos, retain=held.retain)
-            self.published(client)
+            info = client.publish(held.topic, held.payload, qos=held.qos, retain=held.retain)
+            self.published(client, getattr(info, "mid", None), held.made)
 
     def acknowledged(self, mid: int) -> None:
         """The broker acknowledged message *mid*; it is no longer counted."""
         with self._lock:
             self._sent.pop(mid, None)
+            self._made.pop(mid, None)
 
     def connected(self, client: Any) -> None:
         """The broker accepted a connection: send what the last one failed
@@ -188,13 +176,15 @@ class Unsent:
         # And then what was published while the connection was being made.
         self.release(client)
 
-    def published(self, client: Any) -> None:
-        """A publish was handed to paho. While there is no connection they
+    def published(self, client: Any, mid: int | None = None, made: float | None = None) -> None:
+        """A publish was handed to paho, which calls it *mid*. While there is no connection they
         pile up there; every :data:`MAX_HELD` of them, go through the pile so
         an outage of any length holds a bounded number (at most twice
         :data:`MAX_HELD`)."""
         connected = client.is_connected()
         with self._lock:
+            if mid is not None:
+                self._made[mid] = time.monotonic() if made is None else made
             if connected:
                 self._since = 0
                 return
@@ -221,11 +211,13 @@ class Unsent:
         taken = list(take())
         with self._lock:
             counts, self._sent = self._sent, {}
+            times, self._made = self._made, {}
             self._since = 0
         if not taken:
             return
 
         messages: list[Held] = []
+        now = time.monotonic()
         for m in taken:
             # paho marks a message as a duplicate when it was on the wire,
             # unacknowledged, as the connection failed.
@@ -242,12 +234,20 @@ class Unsent:
                     sent,
                 )
                 continue
-            messages.append(Held(m.topic, bytes(m.payload), m.qos, m.retain, sent))
+            held = Held(
+                m.topic, bytes(m.payload), m.qos, m.retain, sent, times.get(m.mid, now)
+            )
+            messages.append(held)
+        kept, late, dropped = keep(messages, now)
+        if late:
+            logger.debug(
+                "Plugin %s does not send %d command results, events or answers it could "
+                "not send before: they were for the moment, and are over %d s old",
+                plugin_id,
+                late,
+                MOMENT,
+            )
 
-        latest_topics = self._latest_only_topics()
-        kept, replaced, dropped = keep(
-            messages, lambda held: held.retain or held.topic in latest_topics
-        )
         if dropped:
             logger.error(
                 "Plugin %s dropped the %d oldest messages it was holding for its next "
@@ -262,26 +262,56 @@ class Unsent:
             logger.warning(
                 "Plugin %s's last connection failed with %d messages not sent or not "
                 "acknowledged. It is connected again and sends %d of them now, oldest "
-                "first, before anything newer (replaced by a newer message on the same "
-                "topic: %d)",
+                "first, before anything newer. The others are in those, or no longer count",
                 plugin_id,
                 len(taken),
                 len(kept),
-                replaced,
             )
         else:
             logger.debug(
-                "Plugin %s has no connection and holds %d messages for the next one "
-                "(replaced by a newer message on the same topic: %d)",
+                "Plugin %s has no connection and holds %d messages for the next one",
                 plugin_id,
                 len(kept),
-                replaced,
             )
 
         resent: dict[int, int] = {}
+        made: dict[int, float] = {}
         for held in kept:
             info = client.publish(held.topic, held.payload, qos=held.qos, retain=held.retain)
+            made[info.mid] = held.made
             if held.sent:
                 resent[info.mid] = held.sent
         with self._lock:
             self._sent.update(resent)
+            self._made.update(made)
+
+
+class HeldLines:
+    """The newest log lines made while there is no connection, for homeCore's
+    live log: :data:`MAX_LINES` of the last :data:`.settle.MOMENT` seconds. They
+    are kept apart, take no place from anything, and go last. Nothing is logged
+    from here, as it runs inside the logger."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lines: deque[tuple[float, str, str]] = deque(maxlen=MAX_LINES)
+
+    def add(self, topic: str, payload: str, connected: bool) -> bool:
+        """Keep a line, when there is no connection or older ones wait. False
+        when it can go out now."""
+        with self._lock:
+            if connected and not self._lines:
+                return False
+            self._lines.append((time.monotonic(), topic, payload))
+            return True
+
+    def send(self, publish: Callable[[str, str], None]) -> None:
+        """Hand each line on, oldest first. *publish* is called without the
+        lock: it takes another, under which a line may be logged."""
+        while True:
+            with self._lock:
+                if not self._lines:
+                    return
+                made, topic, payload = self._lines.popleft()
+            if time.monotonic() - made <= MOMENT:
+                publish(topic, payload)

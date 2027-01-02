@@ -89,6 +89,11 @@ class StreamContext:
             f"homecore/plugins/{plugin.PLUGIN_ID}/commands/{request_id}/events"
         )
         self._terminal = threading.Event()
+        # Held from looking whether the stream has ended until the event is
+        # with the client. A handler may report from several threads: a
+        # progress that had passed the look and was sent after the end stayed
+        # behind as the stream's retained frame, with nothing to clear it.
+        self._sending = threading.Lock()
         self._canceled = threading.Event()
         self._responses: queue.Queue = queue.Queue()
         self._last_ts: datetime | None = None
@@ -213,24 +218,25 @@ class StreamContext:
         self._responses.put(response)
 
     def _emit(self, ev: dict, *, terminal: bool) -> None:
-        if self._terminal.is_set():
-            raise StreamTerminated(
-                f"stream {self.request_id} already terminated; "
-                f"cannot emit {ev.get('stage')!r}"
-            )
-        ev["request_id"] = self.request_id
-        ev["ts"] = self._next_ts()
-        payload = json.dumps(ev)
-        # An event too large for the broker is refused here (logged, with the
-        # topic and sizes, and raised to the handler), before it can count as
-        # the stream's end: a `complete` that was never sent must not stop
-        # the error that follows it from being sent.
-        limits.check_fits(self.topic, payload)
-        if terminal:
-            self._terminal.set()
-        # Retained, so a UI that subscribes mid-action still sees the latest
-        # frame rather than an empty screen until the next one.
-        self._plugin._publish(self.topic, payload, qos=1, retain=True)
+        with self._sending:
+            if self._terminal.is_set():
+                raise StreamTerminated(
+                    f"stream {self.request_id} already terminated; "
+                    f"cannot emit {ev.get('stage')!r}"
+                )
+            ev["request_id"] = self.request_id
+            ev["ts"] = self._next_ts()
+            payload = json.dumps(ev)
+            # An event too large for the broker is refused here (logged, with
+            # the topic and sizes, and raised to the handler), before it can
+            # count as the stream's end: a `complete` that was never sent must
+            # not stop the error that follows it from being sent.
+            limits.check_fits(self.topic, payload)
+            if terminal:
+                self._terminal.set()
+            # Retained, so a UI that subscribes mid-action still sees the
+            # latest frame rather than an empty screen until the next one.
+            self._plugin._publish(self.topic, payload, qos=1, retain=True)
 
     def _next_ts(self) -> str:
         """Now, but always later than this stream's previous event.
@@ -253,6 +259,10 @@ class StreamContext:
         A handler that returns without terminating, or raises, would otherwise
         leave the UI waiting forever on a stream that has already stopped.
         """
+        with self._sending:
+            self._end(error)
+
+    def _end(self, error: BaseException | None) -> None:
         if not self._terminal.is_set():
             self._terminal.set()
             message = (

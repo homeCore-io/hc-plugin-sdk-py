@@ -59,6 +59,9 @@ class ReconcileReport:
     #: caller passed ids it never registered with the SDK. Reported for
     #: diagnosis, no action taken.
     unknown_in_live: list[str] = field(default_factory=list)
+    #: Should have been unregistered and could not be. They stay in the
+    #: plugin's list, so the next reconcile tries them again. Each is logged.
+    failed: list[str] = field(default_factory=list)
 
 
 def scoped_snapshot_path(path: str, plugin_id: str) -> str:
@@ -92,6 +95,8 @@ class DeviceTracker:
         self._lock = threading.Lock()
         self._ids: set[str] = set()
         self._path: str | None = None
+        # One save at a time, from reading the set to moving the file.
+        self._save_lock = threading.Lock()
         # Called, outside the lock, after a device joined or left the set.
         self._on_change = on_change
 
@@ -138,7 +143,7 @@ class DeviceTracker:
                 )
         except FileNotFoundError:
             logger.debug("no device snapshot at %s yet — first run", path)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             logger.warning(
                 "Could not read the plugin's list of published devices %s (%s), so "
                 "devices registered in earlier runs that are gone now are not removed "
@@ -187,16 +192,18 @@ class DeviceTracker:
             parent = os.path.dirname(self._path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            with self._lock:
-                ordered = sorted(self._ids)
-            # Write via a temp file in the same directory and rename, so a crash
-            # mid-write cannot leave a truncated snapshot that reads as "this
-            # plugin registered nothing" and retires every device on next
-            # reconcile.
-            tmp = f"{self._path}.tmp"
-            with open(tmp, "w") as f:
-                json.dump(ordered, f, indent=2)
-            os.replace(tmp, self._path)
+            # Two threads registering at once wrote one temp file together, or
+            # the one with the older list moved its file last.
+            with self._save_lock:
+                ordered = sorted(self.snapshot())
+                # Write via a temp file in the same directory and rename, so a
+                # crash mid-write cannot leave a truncated snapshot that reads
+                # as "this plugin registered nothing" and retires every device
+                # on next reconcile.
+                tmp = f"{self._path}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump(ordered, f, indent=2)
+                os.replace(tmp, self._path)
         except OSError as exc:
             logger.warning(
                 "Could not save the plugin's list of published devices to %s: %s. After a "

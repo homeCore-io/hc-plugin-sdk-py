@@ -3,6 +3,7 @@
 All tests use unittest.mock to avoid a real MQTT broker.
 """
 import json
+import logging
 import os
 import sys
 import threading
@@ -55,6 +56,7 @@ def _make_msg(topic: str, payload: bytes) -> MagicMock:
     msg = MagicMock()
     msg.topic = topic
     msg.payload = payload
+    msg.retain = False
     return msg
 
 
@@ -138,6 +140,57 @@ class TestPublishMethods(unittest.TestCase):
             retain=True,
         )
 
+    def test_a_state_that_does_not_show_a_command_was_done_goes_without_its_id(self):
+        """A lock told to lock that jammed, or reported its battery a moment
+        later, confirmed the command: its id went out with any change credited
+        to it."""
+        plugin = _make_plugin()
+        mc = _attach_mock_client(plugin)
+        hc = {
+            "command_id": "c-1",
+            "command": {"source": "rule", "actor_name": "Night", "correlation_id": "run-1"},
+        }
+        for command, report, done in [
+            ({"locked": True}, {"locked": True, "battery_pct": 80}, True),
+            ({"locked": True}, {"battery_pct": 80}, False),
+            ({"locked": True}, {"locked": False, "jammed": True}, False),
+            ({"brightness_pct": 50}, {"brightness_pct": 49.8}, True),
+            ({"brightness_pct": 50}, {"brightness_pct": None}, False),
+            ({"mode": "Heat"}, {"mode": "heat"}, True),
+            ({"mode": "heat"}, {"mode": "off"}, False),
+            ({"on": True, "brightness_pct": 50}, {"on": True}, True),
+            ({"action": "play"}, {"playback_state": "playing"}, True),
+            ({}, {"on": True}, True),
+        ]:
+            with self.subTest(command=command, report=report):
+                mc.publish.reset_mock()
+                full = {**command, "_hc": hc}
+                plugin.publish_state_partial_for_command("light.01", report, full)
+                plugin.publish_state_for_command("light.01", report, full)
+                partial, whole = (json.loads(c.args[1]) for c in mc.publish.call_args_list)
+                self.assertEqual(partial["_hc"].get("command_id") == "c-1", done)
+                for message in (partial, whole):
+                    change = message["_hc"]["change"]
+                    self.assertEqual(change.get("correlation_id") == "run-1", done)
+                    self.assertEqual(change["actor_name"], "Night")
+
+    def test_a_state_that_makes_an_offline_device_read_online_is_said_once(self):
+        """homeCore takes a state as a sign of life: one published for a device
+        just called offline had it read online, with nothing to say why."""
+        plugin = _make_plugin()
+        _attach_mock_client(plugin)
+        log = "homecore_plugin_sdk"
+        plugin.publish_availability("light.01", False)
+        with self.assertLogs(log, level="DEBUG") as said:
+            plugin.publish_state("light.02", {"on": True})
+            plugin.publish_state_partial("light.01", {"on": True})
+            plugin.publish_state("light.01", {"on": True})
+            plugin.publish_availability("light.01", False)
+            plugin.publish_availability("light.01", True)
+            plugin.publish_state("light.01", {"on": True})
+        about = [line for line in said.output if "last said is offline" in line]
+        self.assertEqual(len(about), 1, said.output)
+
     def test_register_device(self):
         plugin = _make_plugin()
         mc = _attach_mock_client(plugin)
@@ -194,6 +247,12 @@ class TestPublishMethods(unittest.TestCase):
         plugin.unregister_device("sensor.01")
 
         expected = [
+            call(
+                "homecore/devices/sensor/01/alerts",
+                "",
+                qos=1,
+                retain=True,
+            ),
             call(
                 "homecore/devices/sensor/01/state",
                 "",
@@ -270,15 +329,104 @@ class TestCommandRouting(unittest.TestCase):
         plugin._on_message_handler(msg)
         self.assertEqual(plugin.commands, [("light.01", {"on": True})])
 
-    def test_invalid_json_payload(self):
+    def test_a_command_that_is_not_json_is_ignored_and_said(self):
+        """As in the Rust SDK; it used to be handed on as ``{"raw": …}``, which
+        no plugin knows what to do with."""
         plugin = _make_plugin()
         plugin.subscribe_commands("light.01")
         msg = _make_msg("homecore/devices/light/01/cmd", b"not-json")
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        self.assertIn("is not JSON", cm.output[0])
+
+    def test_a_retained_command_is_not_run(self):
+        """The broker sends a command someone published retained again at every
+        reconnect, and it was run each time."""
+        plugin = _make_plugin()
+        plugin.subscribe_commands("light.01")
+        msg = _make_msg("homecore/devices/light/01/cmd", b'{"action": "toggle"}')
+        msg.retain = True
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        self.assertIn("should clear the topic", cm.output[0])
+        msg.retain = False
         plugin._on_message_handler(msg)
         self.assertEqual(len(plugin.commands), 1)
-        device_id, payload = plugin.commands[0]
-        self.assertEqual(device_id, "light.01")
-        self.assertIn("raw", payload)
+
+    def _results(self, mock):
+        return [
+            json.loads(c[0][1])
+            for c in mock.publish.call_args_list
+            if c[0][0] == "homecore/devices/light/01/cmd/result"
+        ]
+
+    def test_a_command_that_arrives_while_stopping_is_refused_and_answered(self):
+        """It was handed to the plugin and could undo what on_stop had just
+        left safe."""
+        plugin = _make_plugin()
+        mock = _attach_mock_client(plugin)
+        plugin.register_device_typed("light.01", "One", "light")
+        command = json.dumps({"on": True, "_hc": {"command_id": "c-9"}}).encode()
+        msg = _make_msg("homecore/devices/light/01/cmd", command)
+        # While the plugin's own hook is at work, and after it.
+        plugin.on_stop = lambda: plugin._on_message_handler(msg)
+        plugin.stop()
+        plugin._on_message_handler(msg)
+        self.assertEqual(plugin.commands, [])
+        refused = {
+            "ok": False,
+            "code": "stopping",
+            "message": "The plugin is stopping and did not take this command",
+            "command_id": "c-9",
+        }
+        self.assertEqual(self._results(mock), [refused, refused])
+        self.assertEqual(plugin.dropped_commands, 0)
+
+    def test_a_command_whose_handler_raises_is_answered_as_failed(self):
+        plugin = _make_plugin()
+        mock = _attach_mock_client(plugin)
+        plugin.register_device_typed("light.01", "One", "light")
+
+        def boom(device_id, payload):
+            payload.clear()
+            raise RuntimeError("boom")
+
+        plugin.on_command = boom
+        command = json.dumps({"on": True, "_hc": {"command_id": "c-3"}}).encode()
+        plugin._on_message_handler(_make_msg("homecore/devices/light/01/cmd", command))
+        # One from a homeCore without command ids.
+        plugin._on_message_handler(_make_msg("homecore/devices/light/01/cmd", b"{}"))
+        failed = {
+            "ok": False,
+            "code": "internal",
+            "message": "The plugin failed while handling this command",
+        }
+        self.assertEqual(self._results(mock), [{**failed, "command_id": "c-3"}, failed])
+        self.assertEqual(plugin.dropped_commands, 2)
+
+    def test_a_management_command_that_is_not_an_object_does_not_end_the_loop(self):
+        plugin = _make_plugin()
+        _attach_mock_client(plugin)
+        plugin._management_enabled = True
+        for payload in (b"[]", b"null", b"5", b"not-json", b"\xff"):
+            with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+                plugin._on_message_handler(
+                    _make_msg("homecore/plugins/plugin.test/manage/cmd", payload)
+                )
+            self.assertIn("is not a JSON object", cm.output[0])
+
+    def test_a_state_that_is_not_json_is_said_and_a_cleared_one_is_not(self):
+        plugin = _make_plugin()
+        seen = []
+        plugin.on_state = lambda device_id, state: seen.append(state)
+        with self.assertLogs("homecore_plugin_sdk", level="WARNING") as cm:
+            plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b""))
+            plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b"{"))
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("homecore/devices/other/1/state", cm.output[0])
+        self.assertEqual(seen, [])
 
     def test_command_for_another_plugins_device_is_ignored(self):
         """The isolation property, which the SDK used to violate.
@@ -889,6 +1037,17 @@ class TestDevicePersistence(unittest.TestCase):
         second.enable_device_persistence(self.path)
         report = second.reconcile_devices(set())
         self.assertEqual(report.stale_unregistered, ["light.gone"])
+
+    def test_reconcile_says_which_devices_it_could_not_remove_and_keeps_them(self):
+        """Before run() nothing can be sent. The devices were reported as
+        removed and left the list, so nothing tried again."""
+        p = _make_plugin()
+        p._devices.add("light.gone")
+        report = p.reconcile_devices(set())
+        self.assertEqual((report.stale_unregistered, report.failed), ([], ["light.gone"]))
+        _attach_mock_client(p)
+        report = p.reconcile_devices(set())
+        self.assertEqual((report.stale_unregistered, report.failed), (["light.gone"], []))
 
     def test_reconcile_reports_ids_it_never_registered(self):
         p = self._plugin()
@@ -2073,3 +2232,154 @@ def test_removal_patch_names_the_keys_homecore_removes():
 
     assert removal_patch("temp_c", "temp_f") == {"_hc": {"remove": ["temp_c", "temp_f"]}}
     assert removal_patch() == {"_hc": {"remove": []}}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Several threads at once
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def test_devices_registered_by_several_threads_are_all_in_the_list(tmp_path, caplog):
+    """They wrote one temporary file together, and the one with the older list
+    could move its file last: after a restart a device that had gone was not
+    removed from homeCore."""
+    path = tmp_path / "ids.json"
+    for _ in range(5):
+        path.unlink(missing_ok=True)
+        plugin = _make_plugin()
+        plugin._devices.enable_persistence(str(path))
+
+        def register(k):
+            for n in range(25):
+                plugin._devices.add(f"t.d{k}_{n}")
+
+        threads = [threading.Thread(target=register, args=(k,)) for k in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(json.loads(path.read_text())) == 200
+    assert "Could not save" not in caplog.text
+
+
+def test_a_list_of_devices_that_is_not_text_is_said_not_raised(tmp_path, caplog):
+    path = tmp_path / "ids.json"
+    path.write_bytes(b"\xff\xfe")
+    _make_plugin()._devices.enable_persistence(str(path))
+    assert "Could not read the plugin's list" in caplog.text
+
+
+def test_nothing_is_reported_on_a_stream_after_its_end():
+    """A progress from another thread, past its look at whether the stream had
+    ended, was sent after the topic was cleared and stayed there for good."""
+    plugin = _make_plugin()
+    plugin._client = MagicMock()
+    ctx = StreamContext(plugin, "r1", "scan")
+    looked, ended = threading.Event(), threading.Event()
+    next_ts = ctx._next_ts
+
+    def slow_ts():
+        if threading.current_thread().name == "reporter":
+            looked.set()
+            ended.wait(0.3)
+        return next_ts()
+
+    ctx._next_ts = slow_ts
+    reporter = threading.Thread(target=ctx.progress, kwargs={"percent": 1}, name="reporter")
+    reporter.start()
+    looked.wait(5)
+    ctx.complete()
+    ctx._finalize(None)
+    ended.set()
+    reporter.join()
+    assert plugin._client.publish.call_args_list[-1][0] == (ctx.topic, "")
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Log levels
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def root_logger():
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield root
+    root.handlers[:] = handlers
+    root.setLevel(level)
+
+
+def test_log_forwarding_turned_on_at_every_connect_forwards_each_line_once(root_logger):
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    for _ in range(3):
+        plugin.enable_log_forwarding("warning")
+    logging.getLogger("x").warning("once")
+    assert len([c for c in client.publish.call_args_list if c[0][0].endswith("/logs")]) == 1
+
+
+def test_off_forwards_nothing(root_logger):
+    """"Off" is a choice in the settings; it was read as "info"."""
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    plugin.enable_log_forwarding("off")
+    logging.getLogger("x").critical("not this")
+    assert client.publish.call_args_list == []
+
+
+def test_set_log_level_takes_every_level_homecore_offers(root_logger):
+    plugin = _make_plugin()
+    client = _attach_mock_client(plugin)
+    plugin._management_enabled = True
+    for level, number in [("trace", 5), ("debug", 10), ("info", 20), ("warn", 30), ("error", 40)]:
+        plugin._on_message_handler(_manage_msg("set_log_level", level=level))
+        assert json.loads(client.publish.call_args[0][1])["status"] == "ok", level
+        assert root_logger.level == number
+    plugin._on_message_handler(_manage_msg("set_log_level", level="loud"))
+    assert json.loads(client.publish.call_args[0][1])["status"] == "error"
+
+
+def test_a_handler_that_holds_up_the_loop_is_said_once_without_values(monkeypatch, caplog):
+    monkeypatch.setattr("homecore_plugin_sdk._SLOW_HANDLER_SECS", 0.05, raising=False)
+    plugin = _make_plugin()
+    plugin.subscribe_commands("door.1")
+    plugin.on_command = lambda device_id, command: time.sleep(float(command.get("wait", 0)))
+    plugin.on_state = lambda device_id, state: time.sleep(0.1)
+    door = "homecore/devices/door/1/cmd"
+    plugin._on_message_handler(_make_msg(door, b'{"code": "4711"}'))
+    assert caplog.text == ""
+    slow = b'{"code": "4711", "wait": 0.1, "_hc": {}}'
+    plugin._on_message_handler(_make_msg(door, slow))
+    plugin._on_message_handler(_make_msg(door, slow))
+    plugin._on_message_handler(_make_msg("homecore/devices/other/1/state", b"{}"))
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 2
+    assert "a command to device door.1 (code, wait)" in said[0]
+    assert "4711" not in said[0]
+    assert "homecore/devices/other/1/state" in said[1]
+
+
+def test_a_plugin_that_takes_the_sdks_own_names_is_told_which(monkeypatch, caplog):
+    class Clashing(ConcretePlugin):
+        def __init__(self):
+            super().__init__()
+            self._follow_lock = threading.Lock()  # the SDK's is reentrant
+            self._rooms = {}  # its own, and nobody else's
+
+        def _publish_alerts(self, *args):
+            pass
+
+    monkeypatch.setattr("homecore_plugin_sdk.PluginBase._run", lambda self, mqtt: None)
+    Clashing().run()
+    [said] = [r.getMessage() for r in caplog.records if "names of its own" in r.getMessage()]
+    assert "_follow_lock, _publish_alerts." in said and "_rooms" not in said
+
+
+def test_what_the_sdk_changes_itself_is_no_clash(monkeypatch, caplog, tmp_path):
+    plugin = _make_plugin()
+    plugin.set_diagnostics({"hub": "up"})
+    plugin.subscribe_state("hue.1")
+    plugin.enable_device_persistence(str(tmp_path / "devices.json"))
+    monkeypatch.setattr("homecore_plugin_sdk.PluginBase._run", lambda self, mqtt: None)
+    plugin.run()
+    assert "names of its own" not in caplog.text

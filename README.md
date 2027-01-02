@@ -87,7 +87,7 @@ Nothing is published to PyPI yet. Install from the GitHub tag, which pins you
 to a known release the same way the Rust SDK's git dependency does:
 
 ```bash
-pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.5.21
+pip install git+https://github.com/homeCore-io/hc-plugin-sdk-py@v0.6.0
 ```
 
 ## How a plugin fits into homeCore
@@ -305,7 +305,24 @@ self.set_diagnostics({"bridges_reachable": 2})  # replaces the whole object
 
 **Dropped commands.** Call `self.dropped_command()` wherever you throw a
 command away (a full queue, a device that isn't ready). The SDK counts one
-itself when `on_command` raises; it logs the exception and keeps running.
+itself when `on_command` raises; it logs the exception, tells homeCore the
+command failed (code `internal`) and keeps running.
+
+**Commands you never see.** Some are not handed to `on_command`, each with a
+warning in the log:
+
+- a *retained* one. The broker sends it again whenever the plugin subscribes,
+  so it would run at every reconnect. homeCore never sends one; whoever did
+  should clear the topic with an empty retained message.
+- one that is not JSON.
+- one that arrives once the plugin is stopping. homeCore is told it failed,
+  code `stopping`.
+
+**Keep handlers quick.** `on_command`, `on_state`, `on_state_partial` and an
+immediate `on_action` run in the plugin's MQTT loop: until one returns, no
+other command is heard and nothing is sent. Hand slow work to a thread of your
+own, or make the action a streaming one. A handler that takes over a second is
+said in the log, once for each kind.
 
 **Command results.** Once you have acted on a command, you can say how it
 went: `ok=False` marks the command failed and shows your message to the
@@ -343,10 +360,15 @@ does not take; otherwise the plugin complains about every command.
 its connection ends without a goodbye, the broker publishes `offline`
 (retained) on `homecore/plugins/{plugin_id}/status`, the same message `stop()`
 sends. Messages the failed connection took with it are sent on the next one,
-oldest first and before anything newer; a retained topic and the heartbeat keep
-only their latest. A message that three connections in a row failed with is
-dropped, and no more than 1024 are held; both are logged. Forwarded log lines
-(QoS 0) are not held. A publish made while a connection is still being made
+oldest first and before anything newer, as are those published while there is
+none. What a device said in the last 30 seconds goes as it was said, step by step,
+so a button press in a short outage is not lost. What is older is made one, with
+the newest value of each attribute; but a leak, smoke or carbon monoxide is told
+however long ago it was, and so is its end. A command's result or an event is not
+sent once it is 30 seconds old. Of other retained topics and the heartbeat the
+latest is sent. A message that three connections in a row failed with is dropped,
+and no more than 1024 are held; both are logged. Of the forwarded
+log lines the newest 200 of the last 30 seconds are sent, after all the rest. A publish made while a connection is still being made
 waits until those messages have gone. With management on, a heartbeat goes out
 as soon as the plugin is connected again, whether or not `on_connect` calls
 `enable_management` a second time. This needs paho-mqtt 2.2.0 or newer, which
@@ -633,13 +655,26 @@ bug; here it is one.
 Use the `_for_command` forms when responding to a command: they carry who
 caused the change, so the UI and the audit log can say so.
 
+They also carry the command's id, which homeCore takes as proof that the command
+was done. So use them for what came *of* the command, not for everything the device
+reports in the seconds after it: a lock told to lock that answered "jammed", or only
+reported its battery, counted as locked. The SDK leaves the id out when the state
+contradicts an attribute the command sets, or has none of them. For an action
+(`{"action": …}`) it can't tell, and believes you; when the change doesn't show the
+action was done, publish it with `publish_state_partial(id, patch, change=asked_by_command(self.change_from_command(cmd)))`. A command done that
+shows in other attributes than it named needs its command result.
+
+homeCore takes any state as a sign of life and shows the device online from then on.
+For a device that is to read offline with new values, publish the state first and
+its offline after it. The debug log says when a state brings one back.
+
 ### Plugin
 
 | Method | Purpose |
 |---|---|
 | `enable_management(interval_secs=, version=, config_path=, capabilities=)` | Heartbeat, remote management, action manifest |
 | `with_ui_dir(dir, version)` | Carry and serve the plugin's own screens |
-| `enable_log_forwarding(min_level=)` | Send your logs to homeCore's live log stream |
+| `enable_log_forwarding(min_level=)` | Send your logs to homeCore's live log stream; `"off"` sends none |
 | `publish_plugin_status(status)` | active / degraded / offline |
 | `publish_event(type, payload)` | A structured event on the bus |
 | `notices` | `.raise_()`, `.clear()`, `.set()`, `.snapshot()` |
@@ -664,13 +699,15 @@ caused the change, so the UI and the audit log can say so.
 | `on_state(device_id, state, retain=False)` | A device you subscribed to changed; `retain` is optional |
 | `on_set_config(config)` | A structured config write |
 | `on_api_access(url, key, scopes)` | homeCore sent REST access (every start) |
-| `on_stop()` | Stopping. Leave what you control safe |
+| `on_stop()` | Stopping. Leave what you control safe; 1 second, on a thread of its own |
 
 **Stopping.** homeCore and a plugin runtime stop a plugin with SIGTERM, and
 kill it 2 seconds later. When `run()` is called from the main thread, SIGTERM
 and Ctrl-C call `stop()`: your `on_stop()`, then every registered device
-offline, the plugin offline, and a disconnect, which ends `run()`. A plugin
-run from another thread calls `stop()` itself.
+offline, the plugin offline, and a disconnect once the broker has those, which
+ends `run()`. `on_stop()` gets 1 second; the goodbye follows even if it has not
+returned. A plugin run from another thread calls `stop()` itself. `stop()` also
+runs when the homeCore that started the plugin has died; the process then ends.
 
 ## Secrets in logs
 
@@ -760,6 +797,9 @@ live devices behind a temporarily unreachable upstream — which looks exactly
 like the bug it exists to prevent, except the devices were fine. Track an
 "everything succeeded" flag across your per-source loop and pass the live set
 only when it holds.
+
+`report.failed` lists the devices that could not be removed. They stay in the list, and
+the next reconcile tries them again.
 
 Plugins whose upstream reports irregularly — battery sensors that go quiet for
 hours — should enable persistence but skip auto-reconcile. An operator can clear

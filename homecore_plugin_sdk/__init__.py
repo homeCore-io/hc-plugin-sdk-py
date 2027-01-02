@@ -51,6 +51,7 @@ import socket
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -87,7 +88,7 @@ from .streaming import StreamContext, StreamTerminated
 from .subscriptions import SubscriptionAnswers
 from . import limits as limits
 from .limits import MAX_PUBLISH_BYTES, MessageTooLargeError
-from .unsent import Unsent
+from .unsent import HeldLines, Unsent
 
 __all__ = [
     "PluginBase",
@@ -95,6 +96,7 @@ __all__ = [
     "removal_patch",
     "command_id",
     "command_fields",
+    "asked_by_command",
     "COMMAND_METADATA_KEYS",
     # Notices
     "PluginNotice",
@@ -147,7 +149,7 @@ TIME_ZONE_TOPIC = "homecore/system/tz"
 #: This SDK's version, reported in every heartbeat. Informational — it tells an
 #: operator which SDK to rebuild against; it is not what core checks
 #: compatibility on.
-SDK_VERSION = "0.5.21"
+SDK_VERSION = "0.6.0"
 
 # After the set of registered devices changes, a heartbeat goes out this long
 # after the last change of a burst, so homeCore's count of the plugin's
@@ -156,6 +158,12 @@ SDK_VERSION = "0.5.21"
 # The same two numbers in the Rust, Node.js and .NET SDKs.
 _DEVICE_CHANGE_QUIET_SECS = 2.0
 _DEVICE_CHANGE_MAX_WAIT_SECS = 5.0
+
+# After a reconnect a heartbeat goes out at once and again this long after: a
+# broker that still held the old connection says "offline" for the plugin (its
+# Last Will) while it takes the new one, which can be after the first. As the
+# Rust SDK does.
+_RECONNECTED_BEAT_SECS = 1.0
 
 #: The wire protocol this SDK speaks, which is core's `hc-types` version. Core
 #: compares it against its own to decide whether the two agree on the shape of
@@ -176,6 +184,18 @@ _REFUSED_RECONNECT_DELAY = (
 
 #: The most of an exception's message a management error reply carries.
 _MAX_ERROR_DETAIL = 500
+
+#: A handler that holds up the MQTT loop for longer than this is said.
+_SLOW_HANDLER_SECS = 1.0
+
+#: How long a plugin's own on_stop may take, as in the other SDKs: homeCore
+#: kills a plugin 2 seconds after asking it to stop, and the goodbye still has
+#: to go out.
+_ON_STOP_LIMIT_SECS = 1.0
+
+#: And how long the stop waits for the broker to acknowledge the goodbye
+#: before it disconnects, as in the Node.js SDK.
+_GOODBYE_LIMIT_SECS = 0.7
 
 #: How much of a forwarded log line's message is kept when the whole line is
 #: too large to send.
@@ -233,8 +253,52 @@ def command_fields(command: Any) -> dict[str, Any]:
     return {k: v for k, v in command.items() if k not in COMMAND_METADATA_KEYS}
 
 
+def _command_name(device_id: str, payload: bytes) -> str:
+    """A command as the log names it: its device, and its action or the
+    attributes it sets. Not their values, which can be a lock's code."""
+    fields = command_fields(json.loads(payload))
+    action = fields.get("action")
+    asks = f"action {action}" if isinstance(action, str) else ", ".join(fields)
+    return f"a command to device {device_id} ({asks})"
+
+
 # For methods whose ``command_id`` parameter hides the function.
 _command_id_of = command_id
+
+
+def asked_by_command(change: dict) -> dict:
+    """*change* (from :meth:`PluginBase.change_from_command`) saying who asked,
+    without the command's ids: for a change that follows from a command but
+    does not show that it was done, such as a lock that jams on being told to
+    lock. Give it as ``change=`` to :meth:`PluginBase.publish_state_partial`.
+    homeCore then says who was behind the change, and goes on waiting for the
+    command."""
+    return {k: v for k, v in change.items() if k != "correlation_id"}
+
+
+def _shows_it_was_done(command: Any, report: Any) -> bool:
+    """Whether *report* can be taken as showing that *command* was done.
+
+    Not when it says otherwise of something the command set (``locked: False``
+    after a command to lock), nor when it says nothing of any of it (a lock's
+    battery level). Judged as homeCore judges a report without an id: switches
+    and words must be equal, and a number only has to be there. An action names
+    no attribute its report could be held against, so there the plugin is
+    believed. The same rules as the Rust SDK's (``publisher.rs``).
+    """
+    asked = command_fields(command)
+    if not asked or "action" in asked or not isinstance(report, dict):
+        return True
+
+    def said(want: Any, got: Any) -> bool:
+        if isinstance(want, bool):
+            return got is want
+        if isinstance(want, str):
+            return isinstance(got, str) and got.lower() == want.lower()
+        return want is None or got is not None
+
+    both = [(want, report[name]) for name, want in asked.items() if name in report]
+    return bool(both) and all(said(want, got) for want, got in both)
 
 
 def _with_command_id(patch: Any, command: Any) -> Any:
@@ -258,6 +322,13 @@ def _refresh_instance_id_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_refresh_instance_id_after_fork)
+
+
+def _log_level(name: str) -> int | None:
+    """A level by its name, in any case: Python's own, and the two more that
+    homeCore's settings offer, ``trace`` (everything) and ``off`` (nothing)."""
+    named = {"TRACE": 5, "OFF": logging.CRITICAL + 1, **logging.getLevelNamesMapping()}
+    return named.get(name.upper())
 
 
 def _u64(v: Any, default: int) -> int:
@@ -340,25 +411,35 @@ class PluginBase(ABC):
         # persistence is enabled — survives a restart so reconcile_devices can
         # tell what has since disappeared.
         self._devices = DeviceTracker(on_change=self._on_devices_changed)
+        # stop() has begun; and it has said everything there is to say. The
+        # second is set, and read on a new connection, with _publish_lock held.
         self._stopping = False
+        # Devices last said to be offline; see _say_if_brought_online.
+        self._said_offline: set[str] = set()
+        self._said_goodbye = False
+        self._stop_lock = threading.Lock()
+        # The thread paho's loop runs on, which cannot wait for the broker.
+        self._loop_thread: threading.Thread | None = None
         # The heartbeat owed for a burst of device changes: its timer, when
         # the burst began and when the beat is due (time.monotonic()).
-        # Reentrant, because stop() runs from a signal handler on whatever
-        # the main thread was doing, which may be holding it.
         self._device_beat_lock = threading.RLock()
         self._device_beat_timer: threading.Timer | None = None
         self._device_beat_first: float | None = None
         self._device_beat_due: float = 0.0
+        # The second heartbeat after a reconnect, until it has gone.
+        self._reconnected_beat_timer: threading.Timer | None = None
         # Held while a heartbeat is made and handed over, so that once
         # stop() has begun the only one that follows is the stopping one.
-        # Reentrant for the same reason as above.
+        # Reentrant: making one can clear a notice, which sends another.
         self._beat_lock = threading.RLock()
 
         # The alerts last published, by topic, so a reconnect can say them
         # again: core's broker forgets retained messages when it restarts, and
         # an alert set an hour ago must not vanish because core did.
         self._alerts: dict[str, str] = {}
-        self._alerts_lock = threading.Lock()
+        # Held from changing or reading the list until what it says is with
+        # paho, so that the last message on a topic is always what is held.
+        self._alerts_lock = threading.RLock()
 
         self._capabilities: Capabilities | None = None
         # The plugin's own screens, when it carries them: what the manifest
@@ -370,6 +451,8 @@ class PluginBase(ABC):
         # REST access from core, once it has sent it (see on_api_access).
         self._api_access: ApiAccess | None = None
         self._api_access_ready = threading.Event()
+        # The handler enable_log_forwarding attached.
+        self._log_handler: MqttLogHandler | None = None
         # The house's time zone, from core (homecore/system/tz), once heard.
         self._time_zone: str | None = None
 
@@ -385,9 +468,18 @@ class PluginBase(ABC):
         # doesn't ask twice.
         self._state_devices: set[str] = set()
         self._state_asked: set[str] = set()
-        self._state_lock = threading.Lock()
+        # Devices of its own it wants no commands for (`unsubscribe_commands`).
+        self._no_commands: set[str] = set()
+        # Held from changing any of these, or the list of devices, until the
+        # subscription that follows is with paho: a topic dropped while a
+        # reconnect asks for everything again must not be asked for after all.
+        self._follow_lock = threading.RLock()
         self._dropped_commands = 0
         self._dropped_lock = threading.Lock()
+        # The kinds of handler whose holding up the MQTT loop has been said.
+        self._slow_said: set[str] = set()
+        # Which hooks take which optional keyword, see _takes.
+        self._hooks_taking: dict[str, tuple[Any, bool]] = {}
         # Free-form, plugin-specific facts for whoever is troubleshooting,
         # sent on every heartbeat. See set_diagnostic.
         self._diagnostics: dict[str, Any] = {}
@@ -395,16 +487,40 @@ class PluginBase(ABC):
         # Held while a message is handed to paho, so that on a new connection
         # what the last one failed with goes out before anything newer.
         self._publish_lock = threading.RLock()
-        self._unsent = Unsent(
-            lambda: self.PLUGIN_ID,
-            lambda: {f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"},
-        )
+        self._unsent = Unsent(lambda: self.PLUGIN_ID)
+        self._held_lines = HeldLines()
         # Whether the last heartbeat was too large to carry its notices.
         self._heartbeat_too_large = False
         # Whether a heartbeat has been made since the broker last accepted a
         # connection; the connect callback makes one when the plugin's own
         # on_connect did not.
         self._beat_since_connect = False
+        # The locks and lists the SDK keeps for itself, which it never
+        # replaces: run() looks whether the plugin has (_taken_names).
+        self._sdk_keeps = {
+            name: value
+            for name, value in vars(self).items()
+            if name.startswith("_")
+            and name != "_diagnostics"  # set_diagnostics replaces it
+            and not isinstance(value, (type(None), bool, int, float, str))
+        }
+
+    def _taken_names(self) -> list[str]:
+        """The SDK's own names a plugin's class uses for something of its own.
+
+        A plugin that set ``self._follow_lock`` to a plain lock replaced the
+        SDK's reentrant one, and a reconnect could wait for itself for ever.
+        """
+        mine = {n for n, v in self._sdk_keeps.items() if getattr(self, n, None) is not v}
+        for cls in type(self).__mro__:
+            if cls is PluginBase:
+                break
+            mine |= {
+                n for n in vars(cls)
+                if n.startswith("_") and not n.startswith("__") and n in vars(PluginBase)
+                and n != "_abc_impl"  # Python's own, on every subclass
+            }
+        return sorted(mine)
 
     # ------------------------------------------------------------------
     # Public API
@@ -535,6 +651,7 @@ class PluginBase(ABC):
         :param change: Optional ``_hc.change`` provenance payload.
         """
         topic = device_topic(device_id, "state")
+        self._say_if_brought_online(device_id)
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(state, change)),
@@ -560,6 +677,7 @@ class PluginBase(ABC):
         :param change: Optional ``_hc.change`` provenance payload.
         """
         topic = device_topic(device_id, "state/partial")
+        self._say_if_brought_online(device_id)
         self._publish(
             topic,
             json.dumps(self._with_state_change_metadata(patch, change)),
@@ -575,15 +693,14 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a full state update caused by a homeCore command."""
-        self.publish_state(
-            device_id,
-            state,
-            change=self.change_from_command(
-                command_payload,
-                fallback_source=fallback_source,
-            ),
+        """Publish a full state update caused by a homeCore command.
+
+        homeCore takes it as proof that the command was done, unless the state
+        says otherwise: see :meth:`publish_state_partial_for_command`."""
+        change, _ = self._change_reported(
+            device_id, command_payload, state, fallback_source
         )
+        self.publish_state(device_id, state, change=change)
 
     def publish_state_partial_for_command(
         self,
@@ -593,17 +710,45 @@ class PluginBase(ABC):
         *,
         fallback_source: str | None = None,
     ) -> None:
-        """Publish a partial state update caused by a homeCore command.
+        """Publish a partial state update caused by a homeCore command:
+        **this is what came of it**.
 
-        It carries the command's id, so homeCore confirms that command."""
+        It carries the command's id, which homeCore takes as proof that the
+        command was done. So don't credit a command with everything the device
+        reports in the seconds after it: a lock told to lock that reported
+        ``jammed``, or only its battery, counted as locked. The id is left out
+        when the patch contradicts an attribute the command sets, or has none
+        of them; who asked is said all the same. For an action
+        (``{"action": ...}``) that can't be told, and the plugin is believed:
+        use :func:`asked_by_command` when the change doesn't show the action
+        was done. A command done that shows in other attributes than it named
+        needs its result: :meth:`publish_command_result`."""
+        change, done = self._change_reported(
+            device_id, command_payload, patch, fallback_source
+        )
         self.publish_state_partial(
             device_id,
-            _with_command_id(patch, command_payload),
-            change=self.change_from_command(
-                command_payload,
-                fallback_source=fallback_source,
-            ),
+            _with_command_id(patch, command_payload) if done else patch,
+            change=change,
         )
+
+    def _change_reported(
+        self, device_id: str, command: dict, report: dict, fallback_source: str | None
+    ) -> tuple[dict, bool]:
+        """Who asked for *command*, for a *report* that follows from it, and
+        whether the report can show that it was done: the command's ids are in
+        the change only then."""
+        change = self.change_from_command(command, fallback_source=fallback_source)
+        if _shows_it_was_done(command, report):
+            return change, True
+        logger.debug(
+            "The state plugin %s publishes for a command to %s does not show that it was "
+            "done, so it goes out without the command's id. homeCore waits for a state "
+            "that does, or for the command's result",
+            self.PLUGIN_ID,
+            device_id,
+        )
+        return asked_by_command(change), False
 
     def register_device(
         self,
@@ -712,24 +857,46 @@ class PluginBase(ABC):
     def unregister_device(self, device_id: str) -> None:
         """Retire a device from homeCore.
 
-        Clears retained state/availability/schema topics and then publishes a
-        plugin-scoped unregister message so homeCore deletes the stored device.
+        Clears retained alerts/state/availability/schema topics and then
+        publishes a plugin-scoped unregister message so homeCore deletes the
+        stored device.
         """
+        alerts_topic = device_topic(device_id, "alerts")
+        with self._alerts_lock:
+            # Or they would be said again at every connect, of a device that
+            # is gone.
+            self._alerts.pop(alerts_topic, None)
+            self._publish(alerts_topic, "", qos=1, retain=True)
         for kind in ("state", "availability", "schema"):
             self._publish(device_topic(device_id, kind), "", qos=1, retain=True)
         topic = f"homecore/plugins/{self.PLUGIN_ID}/unregister"
         payload = json.dumps({"device_id": device_id})
         self._publish(topic, payload, qos=1)
-        self.unsubscribe_commands(device_id)
-        self._devices.discard(device_id)
+        if self._client is None:
+            # Said by _publish. Nothing has gone out, so the device stays in
+            # the list for the next try.
+            return
+        self._said_offline.discard(device_id)
+        with self._follow_lock:
+            self._devices.discard(device_id)
+            self._no_commands.discard(device_id)
+            self._unsubscribe(device_topic(device_id, "cmd"))
 
     def publish_availability(self, device_id: str, available: bool) -> None:
         """Publish an availability heartbeat (retained, QoS 1).
+
+        homeCore takes any state published for a device as a sign of life, and
+        shows the device online from then on. So a device that is to read
+        offline with new values gets its state first and its offline after it.
 
         :param device_id: The target device.
         :param available: ``True`` for ``"online"``, ``False`` for ``"offline"``.
         """
         topic = device_topic(device_id, "availability")
+        if available:
+            self._said_offline.discard(device_id)
+        else:
+            self._said_offline.add(device_id)
         self._publish(topic, "online" if available else "offline", qos=1, retain=True)
 
     def set_alerts(self, device_id: str, alerts: list[PluginAlert]) -> None:
@@ -758,20 +925,25 @@ class PluginBase(ABC):
                 self._alerts[topic] = payload
             else:
                 self._alerts.pop(topic, None)
-        self._publish(topic, payload, qos=1, retain=True)
+            self._publish(topic, payload, qos=1, retain=True)
 
     def _republish_alerts(self) -> None:
         """Say the held alerts again: a restarted core's broker has forgotten
-        them."""
+        them. Each is looked at as its turn comes: one cleared since is left
+        alone."""
         with self._alerts_lock:
-            held = list(self._alerts.items())
-        for topic, payload in held:
-            try:
-                self._publish(topic, payload, qos=1, retain=True)
-            except MessageTooLargeError:
-                # Said by _publish, with the topic and the sizes. Cannot
-                # happen for a list set_alerts accepted; the connect goes on.
-                continue
+            topics = list(self._alerts)
+        for topic in topics:
+            with self._alerts_lock:
+                payload = self._alerts.get(topic)
+                if payload is None:
+                    continue
+                try:
+                    self._publish(topic, payload, qos=1, retain=True)
+                except MessageTooLargeError:
+                    # Said by _publish, with the topic and the sizes. Cannot
+                    # happen for a list set_alerts accepted; the connect goes on.
+                    continue
 
     def publish_plugin_status(self, status: str) -> None:
         """Publish plugin status to ``homecore/plugins/{plugin_id}/status`` (retained).
@@ -941,11 +1113,13 @@ class PluginBase(ABC):
         self._track_device(device_id)
 
     def unsubscribe_commands(self, device_id: str) -> None:
-        """Stop receiving commands for one device."""
+        """Stop receiving commands for one device, until
+        :meth:`subscribe_commands` or a ``register_device*`` call for it."""
         topic = device_topic(device_id, "cmd")
-        if self._client is not None:
-            self._client.unsubscribe(topic)
-        self._subscriptions.forget(topic)
+        with self._follow_lock:
+            if device_id in self._devices:
+                self._no_commands.add(device_id)
+            self._unsubscribe(topic)
 
     def enable_device_persistence(self, path: str) -> None:
         """Remember across restarts which devices this plugin registered.
@@ -962,6 +1136,20 @@ class PluginBase(ABC):
         """
         self._devices.enable_persistence(scoped_snapshot_path(path, self.PLUGIN_ID))
 
+    def _say_if_brought_online(self, device_id: str) -> None:
+        """A state is published for a device this plugin last called offline.
+        Once for each time it went offline."""
+        if device_id not in self._said_offline:
+            return
+        self._said_offline.discard(device_id)
+        logger.debug(
+            "Plugin %s publishes a state for %s, which it last said is offline: homeCore "
+            "shows it online from here on, though the broker still keeps its offline. "
+            "Publish its availability after the state, whichever it is",
+            self.PLUGIN_ID,
+            device_id,
+        )
+
     def reconcile_devices(self, live: set[str]) -> ReconcileReport:
         """Unregister every device this plugin knows about that is not in *live*.
 
@@ -976,16 +1164,20 @@ class PluginBase(ABC):
 
         Ids in *live* that were never registered are reported in
         ``unknown_in_live`` and otherwise ignored — register them first if you
-        meant to keep them.
+        meant to keep them. What could not be removed is in ``failed``, and is
+        tried again by the next call.
         """
         known = self._devices.snapshot()
         stale = sorted(known - live)
         unknown = sorted(live - known)
 
-        unregistered = []
+        unregistered: list[str] = []
+        failed: list[str] = []
         for device_id in stale:
             try:
                 self.unregister_device(device_id)
+                if device_id in self._devices:
+                    raise RuntimeError("the plugin has not connected yet")
                 unregistered.append(device_id)
                 logger.info(
                     "Plugin %s removed device %s from homeCore: it was registered before "
@@ -994,6 +1186,7 @@ class PluginBase(ABC):
                     device_id,
                 )
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+                failed.append(device_id)
                 logger.warning(
                     "Plugin %s could not remove device %s from homeCore, though its system "
                     "no longer reports it: %s. It stays in the plugin's list and is tried "
@@ -1009,7 +1202,9 @@ class PluginBase(ABC):
                 "register them first if they should be kept",
                 len(unknown),
             )
-        return ReconcileReport(stale_unregistered=unregistered, unknown_in_live=unknown)
+        return ReconcileReport(
+            stale_unregistered=unregistered, unknown_in_live=unknown, failed=failed
+        )
 
     def subscribe_state(self, device_id: str) -> None:
         """Receive *state* updates for a device this plugin does not own.
@@ -1031,23 +1226,26 @@ class PluginBase(ABC):
         :meth:`run`.
         """
         _require_device_id(device_id)
-        with self._state_lock:
+        with self._follow_lock:
             self._state_devices.add(device_id)
-            if device_id in self._state_asked:
-                return  # already asked for on this connection
-            self._state_asked.add(device_id)
-        self._subscribe(device_topic(device_id, "state"))
-        self._subscribe(device_topic(device_id, "state/partial"))
+            self._ask_for_state(device_id)
 
     def unsubscribe_state(self, device_id: str) -> None:
         topics = [device_topic(device_id, "state"), device_topic(device_id, "state/partial")]
-        with self._state_lock:
+        with self._follow_lock:
             self._state_devices.discard(device_id)
             self._state_asked.discard(device_id)
-        for topic in topics:
-            if self._client is not None:
-                self._client.unsubscribe(topic)
-            self._subscriptions.forget(topic)
+            for topic in topics:
+                self._unsubscribe(topic)
+
+    def _ask_for_state(self, device_id: str) -> None:
+        """Subscribe to a followed device's state, once per connection. Holds
+        ``_follow_lock``."""
+        if device_id in self._state_asked:
+            return
+        self._state_asked.add(device_id)
+        self._subscribe(device_topic(device_id, "state"))
+        self._subscribe(device_topic(device_id, "state/partial"))
 
     def publish_event(self, event_type: str, payload: dict) -> None:
         """Publish a structured event (QoS 1, not retained).
@@ -1116,8 +1314,39 @@ class PluginBase(ABC):
     def _heartbeat_loop(self) -> None:
         """Beat now, then every ``_heartbeat_interval`` seconds until stop()."""
         while not self._heartbeat_stop.is_set():
-            self._publish_heartbeat()
+            self._beat()
             self._heartbeat_stop.wait(self._heartbeat_interval)
+
+    def _beat(self) -> None:
+        """Send a heartbeat where a failure has nobody to be raised to. Raised
+        on the heartbeat thread it ended the thread: a plugin that ran on, and
+        that homeCore counted as stopped."""
+        try:
+            self._publish_heartbeat()
+        except Exception:  # noqa: BLE001 - see above
+            logger.exception(
+                "Plugin %s could not send a heartbeat. The next is tried in at most %s s; "
+                "homeCore counts the plugin stopped if they keep failing",
+                self.PLUGIN_ID,
+                self._heartbeat_interval,
+            )
+
+    def _beat_again_soon(self) -> None:
+        """Send the second heartbeat of a reconnect, see
+        ``_RECONNECTED_BEAT_SECS``."""
+
+        def due() -> None:
+            # Gone again: the next connection sends its own.
+            if self._client.is_connected():
+                self._beat()
+
+        timer = threading.Timer(_RECONNECTED_BEAT_SECS, due)
+        timer.daemon = True
+        timer.name = f"{self.PLUGIN_ID}-reconnected-heartbeat"
+        previous, self._reconnected_beat_timer = self._reconnected_beat_timer, timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
 
     def with_ui_dir(self, directory: str, version: str) -> "PluginBase":
         """Carry and serve the plugin's own screens: the built UI folder
@@ -1167,7 +1396,7 @@ class PluginBase(ABC):
         `interval_secs` of the operator looking at a plugin that seems fine.
         """
         if self._management_enabled and self._client is not None:
-            self._publish_heartbeat()
+            self._beat()
 
     def _on_devices_changed(self) -> None:
         """A device joined or left the set: owe homeCore a heartbeat soon.
@@ -1239,13 +1468,15 @@ class PluginBase(ABC):
                 )
 
     def _cancel_device_beat(self) -> None:
-        """Drop the owed heartbeat, if any. Called when the plugin stops."""
+        """Drop the owed heartbeats, if any. Called when the plugin stops."""
         with self._device_beat_lock:
             timer = self._device_beat_timer
             self._device_beat_timer = None
             self._device_beat_first = None
             if timer is not None:
                 timer.cancel()
+        if self._reconnected_beat_timer is not None:
+            self._reconnected_beat_timer.cancel()
 
     def _publish_stopping_heartbeat(self) -> None:
         """The last heartbeat, saying this copy is stopping, sent before it
@@ -1312,7 +1543,20 @@ class PluginBase(ABC):
         if stopping:
             hb["stopping"] = True
         topic = f"homecore/plugins/{self.PLUGIN_ID}/heartbeat"
-        payload = json.dumps(hb)
+        try:
+            payload = json.dumps(hb)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            # Only the diagnostics can be anything: a value JSON has no form
+            # for, or one the plugin was changing.
+            logger.error(
+                "Plugin %s's diagnostics could not be written as JSON (%s), so this "
+                "heartbeat goes without them. Set only strings, numbers, booleans, lists "
+                "and dicts with set_diagnostic, and do not change one that has been set",
+                self.PLUGIN_ID,
+                exc,
+            )
+            hb.pop("diagnostics", None)
+            payload = json.dumps(hb)
         if not self._heartbeat_fits(topic, payload):
             # Without its notices, so homeCore still hears the plugin is
             # alive: no heartbeat at all reads as a dead plugin.
@@ -1409,16 +1653,20 @@ class PluginBase(ABC):
         return self._api_access
 
     def enable_log_forwarding(self, min_level: str = "INFO") -> None:
-        """Attach an MQTT log handler to the root logger.
+        """Attach an MQTT log handler to the root logger. Called again (from
+        :meth:`on_connect`, say), it only sets the level.
 
         Log records at or above *min_level* are published to
         ``homecore/plugins/{plugin_id}/logs`` as JSON (QoS 0, not retained).
 
-        :param min_level: Minimum log level name (e.g. ``"DEBUG"``, ``"INFO"``).
+        :param min_level: Minimum log level name (e.g. ``"DEBUG"``, ``"INFO"``), or
+            ``"OFF"`` to forward nothing. An unknown name is ``"INFO"``.
         """
-        handler = MqttLogHandler(self)
-        handler.setLevel(getattr(logging, min_level.upper(), logging.INFO))
-        logging.getLogger().addHandler(handler)
+        if self._log_handler is None:
+            self._log_handler = MqttLogHandler(self)
+        level = _log_level(min_level)
+        self._log_handler.setLevel(logging.INFO if level is None else level)
+        logging.getLogger().addHandler(self._log_handler)
 
     # ------------------------------------------------------------------
     # Subclass hooks
@@ -1443,7 +1691,9 @@ class PluginBase(ABC):
         """Called once when the plugin is stopping, before it says goodbye.
 
         Leave what you control safe here (turn off a heater you were running,
-        close a session). Your devices are marked offline after this returns.
+        close a session). It gets 1 second, since homeCore kills a plugin 2
+        seconds after asking it to stop, and runs on a thread of its own.
+        Your devices are marked offline after it returns.
         """
 
     def stop(self) -> None:
@@ -1453,11 +1703,14 @@ class PluginBase(ABC):
         Called on SIGTERM (how homeCore and a plugin runtime stop a plugin) and
         on Ctrl-C, so a stopped plugin's devices read offline at once rather
         than showing their last state as if nothing had happened. Safe to call
-        more than once.
+        more than once, and from any thread. Commands that arrive from here on
+        are not handed to the plugin but answered as failed, code
+        ``stopping``.
         """
-        if self._stopping:
-            return
-        self._stopping = True
+        with self._stop_lock:
+            if self._stopping:
+                return
+            self._stopping = True
         self._heartbeat_stop.set()
         # Before anything is marked offline: waits for an extra heartbeat
         # being sent right now, and stops one that is still owed.
@@ -1465,14 +1718,7 @@ class PluginBase(ABC):
         # First of all that is said: homeCore then takes the goodbyes below
         # as this copy's, not the plugin's, when another copy still runs.
         self._publish_stopping_heartbeat()
-        try:
-            self.on_stop()
-        except Exception:  # noqa: BLE001 - stopping must not fail on a hook
-            logger.exception(
-                "Plugin %s's own on_stop hook raised while the plugin was stopping; "
-                "it stops anyway, marking its devices offline",
-                self.PLUGIN_ID,
-            )
+        self._run_on_stop()
         for device_id in sorted(self._devices.snapshot()):
             self.publish_availability(device_id, False)
         self.publish_plugin_status("offline")
@@ -1482,13 +1728,80 @@ class PluginBase(ABC):
             self.PLUGIN_ID,
             len(self._devices),
         )
-        if self._client is not None:
-            # Stopped while a connection was being made: the goodbyes above
-            # were kept back for it, and go to paho now.
-            with self._publish_lock:
-                self._unsent.release(self._client)
-            # Queued after the messages above, so they go out first.
-            self._client.disconnect()
+        client = self._client
+        if client is None:
+            return
+        # Stopped while a connection was being made: the goodbyes above were
+        # kept back for it, and go to paho now.
+        with self._publish_lock:
+            self._unsent.release(client)
+            self._said_goodbye = True
+        if threading.current_thread() is self._loop_thread:
+            # The loop has to go on for the answers to arrive.
+            self._end_soon(client)
+        else:
+            self._end(client)
+
+    def _end(self, client: Any) -> None:
+        """Disconnect once the broker has the goodbye, or has had
+        ``_GOODBYE_LIMIT_SECS`` to take it. paho has only 20 messages on the
+        way at a time and a DISCONNECT does not wait for the rest, so sent at
+        once it left every device from about the twentieth on reading
+        online."""
+        deadline = time.monotonic() + _GOODBYE_LIMIT_SECS
+        while client.is_connected() and unbound.unacknowledged(client):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Plugin %s disconnects without the broker having acknowledged its last "
+                    "messages within %g s: some of its devices may keep reading online "
+                    "until homeCore hears the plugin is offline",
+                    self.PLUGIN_ID,
+                    _GOODBYE_LIMIT_SECS,
+                )
+                break
+            time.sleep(0.005)
+        client.disconnect()
+
+    def _end_soon(self, client: Any) -> None:
+        """:meth:`_end` for the loop's own thread."""
+        threading.Thread(
+            target=self._end, args=(client,), daemon=True, name=f"{self.PLUGIN_ID}-stop"
+        ).start()
+
+    def _run_on_stop(self) -> None:
+        """The plugin's :meth:`on_stop`, for no longer than it may take: one
+        that hangs must not take the goodbye with it."""
+
+        def run() -> None:
+            try:
+                self.on_stop()
+            except BaseException:  # noqa: BLE001 - stopping must not fail on a hook
+                logger.exception(
+                    "Plugin %s's own on_stop hook raised while the plugin was stopping; "
+                    "it stops anyway, marking its devices offline",
+                    self.PLUGIN_ID,
+                )
+
+        hook = threading.Thread(target=run, daemon=True, name=f"{self.PLUGIN_ID}-on-stop")
+        hook.start()
+        hook.join(_ON_STOP_LIMIT_SECS)
+        if hook.is_alive():
+            logger.warning(
+                "Plugin %s's own on_stop hook ran past its %g s limit; marking its devices "
+                "offline and stopping without waiting for it, as homeCore kills a plugin "
+                "2 s after asking it to stop",
+                self.PLUGIN_ID,
+                _ON_STOP_LIMIT_SECS,
+            )
+
+    def _stop_from_signal(self, _sig: Any, _frame: Any) -> None:
+        """SIGTERM. The handler runs on the main thread between any two steps
+        of what it was doing, a lock held included, and the stop needs those
+        locks: run here, it could wait for itself for ever. So it has a
+        thread of its own, and the main thread goes on."""
+        threading.Thread(
+            target=self.stop, daemon=True, name=f"{self.PLUGIN_ID}-stop"
+        ).start()
 
     def on_action(
         self,
@@ -1662,7 +1975,15 @@ class PluginBase(ABC):
                 f"Plugin {self.PLUGIN_ID} has been stopped and cannot run again; "
                 "create a new instance to run it again."
             )
-        supervised.watch(self.PLUGIN_ID)
+        taken = self._taken_names()
+        if taken:
+            logger.error(
+                "Plugin %s uses names of its own that are the SDK's: %s. What the SDK keeps "
+                "there is replaced, so it can fail in ways that are hard to trace, or stop "
+                "answering. Rename them in the plugin",
+                self.PLUGIN_ID, ", ".join(taken),
+            )
+        supervised.watch(self.PLUGIN_ID, self.stop)
         try:
             import paho.mqtt.client as mqtt
         except ImportError as exc:
@@ -1715,6 +2036,15 @@ class PluginBase(ABC):
                 # what the last one failed with, oldest first.
                 with self._publish_lock:
                     self._unsent.connected(c)
+                    if self._stopping:
+                        # Asked to stop while this connection was being made.
+                        # What the goodbye said so far has just gone out; the
+                        # rest follows from stop(), which then disconnects.
+                        # If it already has, paho connected all the same and
+                        # would run on.
+                        if self._said_goodbye:
+                            self._end_soon(c)
+                        return
                 logger.info(
                     "Plugin %s connected to homeCore's broker at %s:%s; subscribing to "
                     "its topics again and republishing its alerts and capabilities",
@@ -1725,21 +2055,7 @@ class PluginBase(ABC):
                 self._connection.connected()
                 self._subscriptions.connected()
                 c.reconnect_delay_set(*_RECONNECT_DELAY)
-                # Re-subscribe to the devices we already knew about. On a
-                # reconnect the broker has forgotten our subscriptions, and
-                # on_connect may register the same devices again — which is
-                # idempotent, but this covers a plugin that registers lazily.
-                for device_id in sorted(self._devices.snapshot()):
-                    self._subscribe(device_topic(device_id, "cmd"))
-                # And the devices it follows: a `subscribe_state` made
-                # anywhere but `on_connect` used to be lost at the first
-                # reconnect.
-                with self._state_lock:
-                    following = sorted(self._state_devices)
-                    self._state_asked = set(following)
-                for device_id in following:
-                    self._subscribe(device_topic(device_id, "state"))
-                    self._subscribe(device_topic(device_id, "state/partial"))
+                self._subscribe_again()
                 # The house's time zone, retained by core, as the Rust SDK
                 # does: applied to this process and told to on_time_zone.
                 self._subscribe(TIME_ZONE_TOPIC)
@@ -1768,8 +2084,15 @@ class PluginBase(ABC):
                 # enable_management again: after a failed connection the
                 # broker said this plugin was offline (its Last Will), and
                 # homeCore should not wait out the interval to hear it is back.
-                if self._management_enabled and not self._beat_since_connect:
-                    self._publish_heartbeat()
+                if self._management_enabled:
+                    if not self._beat_since_connect:
+                        self._beat()
+                    if self._connection.connects > 1:
+                        self._beat_again_soon()
+                # After all the rest: what was logged while it was away.
+                self._held_lines.send(
+                    lambda topic, line: self._publish(topic, line, qos=0, quiet=True)
+                )
             else:
                 wait = self._connection.login_refused(str(reason_code))
                 logger.error(
@@ -1843,15 +2166,19 @@ class PluginBase(ABC):
         client.on_subscribe = _on_subscribe
         client.on_publish = _on_publish
         client.on_socket_open = _on_socket_open
+        unbound.write_from_the_loop(client)
 
         # SIGTERM is how homeCore and a plugin runtime stop a plugin. Python's
         # default ends the process on the spot, leaving every device "online"
         # with its last state. Signal handlers can only be set from the main
         # thread; a plugin run from another thread calls stop() itself.
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, lambda _sig, _frame: self.stop())
+            signal.signal(signal.SIGTERM, self._stop_from_signal)
 
-        client.connect(self.broker_host, self.broker_port, keepalive=60)
+        # A dead connection is noticed within twice this. Longer than the 30 s
+        # something is news for, and a link that came back on the same connection
+        # would deliver a press from a minute ago.
+        client.connect(self.broker_host, self.broker_port, keepalive=15)
         logger.info(
             "Plugin %s starting its event loop: connecting to homeCore's broker at %s:%s "
             "and handling its messages",
@@ -1859,11 +2186,13 @@ class PluginBase(ABC):
             self.broker_host,
             self.broker_port,
         )
+        self._loop_thread = threading.current_thread()
         try:
             client.loop_forever()
         except KeyboardInterrupt:
-            self.stop()
-            # Let the goodbye messages and DISCONNECT go out.
+            # On a thread of its own, as for SIGTERM, while the loop goes on
+            # and lets the goodbye and the DISCONNECT out.
+            self._stop_from_signal(None, None)
             client.loop_forever()
 
     # ------------------------------------------------------------------
@@ -1886,37 +2215,20 @@ class PluginBase(ABC):
                 if device_id not in self._devices:
                     logger.debug("ignoring command for unowned device %s", device_id)
                     return
-                try:
-                    payload = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    payload = {"raw": msg.payload.decode(errors="replace")}
-                try:
-                    self.on_command(device_id, payload)
-                except Exception:  # noqa: BLE001 - one bad command must not end the loop
-                    total = self.dropped_command()
-                    logger.exception(
-                        "Plugin %s's on_command raised for a command to device %s, so the "
-                        "command was dropped (%d dropped so far); the plugin carries on "
-                        "with the next one",
-                        self.PLUGIN_ID,
-                        device_id,
-                        total,
-                    )
+                self._handle_command(device_id, msg)
                 return
 
             # State of a device owned by someone else, for cross-device
             # consumers (subscribe_state).
             if dt.kind == "state":
-                try:
-                    state = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    return
+                state = self._state_of(msg, device_id, "on_state")
                 if isinstance(state, dict):
                     try:
+                        retain = {}
                         if self._on_state_takes_retain():
-                            self.on_state(device_id, state, retain=bool(msg.retain))
-                        else:
-                            self.on_state(device_id, state)
+                            retain = {"retain": bool(msg.retain)}
+                        what = lambda: f"a message on {msg.topic}"  # noqa: E731
+                        self._in_loop("states", what, self.on_state, device_id, state, **retain)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
                         logger.exception(
                             "Plugin %s's on_state raised for a state update of device %s; "
@@ -1926,13 +2238,11 @@ class PluginBase(ABC):
                         )
                 return
             if dt.kind == "state/partial":
-                try:
-                    patch = json.loads(msg.payload)
-                except (json.JSONDecodeError, ValueError):
-                    return
+                patch = self._state_of(msg, device_id, "on_state_partial")
                 if isinstance(patch, dict):
                     try:
-                        self.on_state_partial(device_id, patch)
+                        what = lambda: f"a message on {msg.topic}"  # noqa: E731
+                        self._in_loop("states", what, self.on_state_partial, device_id, patch)
                     except Exception:  # noqa: BLE001 - one bad state must not end the loop
                         logger.exception(
                             "Plugin %s's on_state_partial raised for a partial state update "
@@ -1969,6 +2279,155 @@ class PluginBase(ABC):
         ):
             self._handle_manage_cmd(msg)
 
+    def _subscribe_again(self) -> None:
+        """Ask for the plugin's own devices' commands and the state it follows:
+        on a reconnect the broker has forgotten both. on_connect may register
+        the same devices again, which is idempotent; this covers a plugin that
+        registers lazily. Each is looked at as its turn comes, so what another
+        thread drops meanwhile stays dropped."""
+        for device_id in sorted(self._devices.snapshot()):
+            with self._follow_lock:
+                if device_id in self._devices and device_id not in self._no_commands:
+                    self._subscribe(device_topic(device_id, "cmd"))
+        with self._follow_lock:
+            self._state_asked.clear()
+            following = sorted(self._state_devices)
+        for device_id in following:
+            with self._follow_lock:
+                if device_id in self._state_devices:
+                    self._ask_for_state(device_id)
+
+    def _handle_command(self, device_id: str, msg: Any) -> None:
+        """Hand a command for one of this plugin's devices to
+        :meth:`on_command`, or say why not. The same rules and words as the
+        Rust SDK's (``incoming.rs``, ``session.rs``)."""
+        # A command is for now: homeCore never keeps one. But a rule's MQTT
+        # step, or any other client, can publish one retained, and it was then
+        # run again at every reconnect and every start of the plugin. The
+        # broker marks only that replay as retained, never a command as it is
+        # sent, so nothing live is dropped.
+        if msg.retain:
+            logger.warning(
+                "Not running the command on %s: it is a retained message, kept by the "
+                "broker and sent again because this plugin subscribed, not a command sent "
+                "now. Whoever published it retained should clear the topic (an empty "
+                "retained message) and send commands unretained",
+                msg.topic,
+            )
+            return
+        try:
+            command = json.loads(msg.payload)
+        except ValueError as exc:
+            logger.warning(
+                "Ignoring a command on %s: the payload is not JSON (%s). The device was "
+                "not told anything; whoever sent it must send a JSON object",
+                msg.topic,
+                exc,
+            )
+            return
+        if self._stopping:
+            # What on_stop left safe stays so, and whoever sent the command
+            # hears that it was not taken.
+            logger.warning(
+                "Plugin %s did not take a command for device %s: it is stopping. homeCore "
+                "is told the command failed; send it again once the plugin is running",
+                self.PLUGIN_ID,
+                device_id,
+            )
+            self._refuse_command(
+                device_id,
+                command,
+                "stopping",
+                "The plugin is stopping and did not take this command",
+            )
+            return
+        # Read first: the handler is free to take the payload apart.
+        cid = command_id(command)
+        try:
+            what = lambda: _command_name(device_id, msg.payload)  # noqa: E731
+            self._in_loop("commands", what, self.on_command, device_id, command)
+        except Exception:  # noqa: BLE001 - one bad command must not end the loop
+            total = self.dropped_command()
+            logger.exception(
+                "Plugin %s's on_command raised for a command to device %s, so the "
+                "command was dropped (%d dropped so far) and homeCore is told it failed; "
+                "the plugin carries on with the next one",
+                self.PLUGIN_ID,
+                device_id,
+                total,
+            )
+            self._refuse_command(
+                device_id,
+                {"_hc": {"command_id": cid}},
+                "internal",
+                "The plugin failed while handling this command",
+            )
+
+    def _in_loop(
+        self, kind: str, what: Callable[[], str], handler: Callable, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Call one of the plugin's own handlers, which the MQTT loop waits
+        for. One that takes too long is said, once for each *kind*; *what*
+        names the message, and is asked only then."""
+        started = time.monotonic()
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            took = time.monotonic() - started
+            if took > _SLOW_HANDLER_SECS and kind not in self._slow_said:
+                self._slow_said.add(kind)
+                logger.warning(
+                    "Plugin %s's handler for %s took %.1f s over %s. It runs in the "
+                    "plugin's MQTT loop, so nothing else was heard or sent meanwhile: every "
+                    "later command waited, and after about 90 s the broker drops the "
+                    "connection. The plugin should hand such work to a thread of its own. "
+                    "Said once for each handler until the plugin restarts",
+                    self.PLUGIN_ID,
+                    kind,
+                    took,
+                    what(),
+                )
+
+    def _refuse_command(self, device_id: str, command: Any, code: str, message: str) -> None:
+        """Answer a command the plugin did not carry out. Runs in the MQTT
+        loop, which a failure to answer must not end."""
+        try:
+            self.publish_command_result(device_id, False, code, message, command=command)
+        except Exception:  # noqa: BLE001 - see above
+            logger.exception(
+                "Plugin %s could not tell homeCore that a command to device %s failed "
+                "(%s); homeCore finds out when its wait for an answer runs out",
+                self.PLUGIN_ID,
+                device_id,
+                code,
+            )
+
+    def _state_of(self, msg: Any, device_id: str, hook: str) -> Any:
+        """The state in a message on another device's state topic; None when
+        there is none to hand on."""
+        if not msg.payload:
+            logger.debug("state cleared on %s: the device is gone", msg.topic)
+            return None
+        try:
+            return json.loads(msg.payload)
+        except ValueError as exc:
+            logger.warning(
+                "Plugin %s ignored a state message for device %s on %s: the payload is "
+                "not JSON (%s). The plugin's %s is not told of it",
+                self.PLUGIN_ID,
+                device_id,
+                msg.topic,
+                exc,
+                hook,
+            )
+            return None
+
+    def _forward_line(self, topic: str, payload: str) -> None:
+        """Send a log line, or keep it until there is a connection."""
+        connected = self._client is not None and self._client.is_connected()
+        if not self._held_lines.add(topic, payload, connected):
+            self._publish(topic, payload, qos=0, retain=False, quiet=True)
+
     def _publish(
         self,
         topic: str,
@@ -2002,7 +2461,7 @@ class PluginBase(ABC):
                 return
             info = self._client.publish(topic, payload, qos=qos, retain=retain)
             if qos > 0:
-                self._unsent.published(self._client)
+                self._unsent.published(self._client, getattr(info, "mid", None))
         if not quiet and getattr(info, "rc", 0) == _PAHO_QUEUE_FULL:
             logger.error(
                 "Plugin %s's message on %s was not taken by the MQTT client: its queue of "
@@ -2026,7 +2485,17 @@ class PluginBase(ABC):
         """Process a management command message."""
         try:
             payload = json.loads(msg.payload)
-        except (json.JSONDecodeError, ValueError):
+            if not isinstance(payload, dict):
+                raise ValueError("it is not an object")
+        except ValueError as exc:
+            # Raised further, it would leave paho's loop and end the plugin.
+            logger.warning(
+                "Plugin %s did not answer a management command on %s: the payload is not "
+                "a JSON object (%s). Whoever sent it gets no answer, so its request times out",
+                self.PLUGIN_ID,
+                msg.topic,
+                exc,
+            )
             return
         action = payload.get("action")
         request_id = payload.get("request_id")
@@ -2109,7 +2578,7 @@ class PluginBase(ABC):
 
         elif action == "set_log_level":
             level_name = payload.get("level", "INFO").upper()
-            level = getattr(logging, level_name, None)
+            level = _log_level(level_name)
             if level is not None:
                 logging.getLogger().setLevel(level)
                 self._publish(
@@ -2252,10 +2721,9 @@ class PluginBase(ABC):
             return
 
         try:
-            if self._on_action_takes_caller():
-                result = self.on_action(action, params, None, caller=caller)
-            else:
-                result = self.on_action(action, params, None)
+            who = {"caller": caller} if self._on_action_takes_caller() else {}
+            what = lambda: f"the action {action}"  # noqa: E731
+            result = self._in_loop("actions", what, self.on_action, action, params, None, **who)
         except Exception as exc:  # noqa: BLE001 - a plugin bug must not kill the loop
             logger.exception(
                 "Plugin %s's on_action raised for the action %r (request %s); homeCore "
@@ -2272,20 +2740,30 @@ class PluginBase(ABC):
         else:
             self._respond(request_id, extra=result)
 
+    def _takes(self, hook: Any, name: str) -> bool:
+        """Whether *hook* accepts *name* as a keyword. Looked up once per
+        function: it is asked for every state a plugin follows."""
+        function = getattr(hook, "__func__", hook)
+        known = self._hooks_taking.get(name)
+        if known is not None and known[0] is function:
+            return known[1]
+        try:
+            params = inspect.signature(hook).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        takes = any(
+            p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+        )
+        self._hooks_taking[name] = (function, takes)
+        return takes
+
     def _on_action_takes_caller(self) -> bool:
         """Whether this plugin's :meth:`on_action` accepts ``caller=``.
 
         Older plugins override it with ``(action, params, ctx=None)``; they
         keep working, they just do not hear who called.
         """
-        try:
-            sig = inspect.signature(self.on_action)
-        except (TypeError, ValueError):
-            return False
-        return any(
-            p.name == "caller" or p.kind is inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        )
+        return self._takes(self.on_action, "caller")
 
     def _on_state_takes_retain(self) -> bool:
         """Whether this plugin's :meth:`on_state` accepts ``retain=``.
@@ -2293,14 +2771,7 @@ class PluginBase(ABC):
         Older plugins override it with ``(device_id, state)``; they keep
         working, they just do not hear whether a state was retained.
         """
-        try:
-            sig = inspect.signature(self.on_state)
-        except (TypeError, ValueError):
-            return False
-        return any(
-            p.name == "retain" or p.kind is inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        )
+        return self._takes(self.on_state, "retain")
 
     def _start_stream(
         self,
@@ -2431,10 +2902,12 @@ class PluginBase(ABC):
         first-plugin bug: the device appears in homeCore, its state updates,
         and every command silently goes nowhere.
         """
-        new = device_id not in self._devices
-        self._devices.add(device_id)
-        if new:
-            self._subscribe(device_topic(device_id, "cmd"))
+        with self._follow_lock:
+            ask = device_id not in self._devices or device_id in self._no_commands
+            self._devices.add(device_id)
+            self._no_commands.discard(device_id)
+            if ask:
+                self._subscribe(device_topic(device_id, "cmd"))
 
     def _subscribe(self, topic: str) -> None:
         """Subscribe (QoS 1), keeping the topic so a refusal by the broker
@@ -2442,6 +2915,11 @@ class PluginBase(ABC):
         than going unnoticed."""
         if self._client is not None:
             self._subscriptions.subscribe(self._client, topic, qos=1)
+
+    def _unsubscribe(self, topic: str) -> None:
+        if self._client is not None:
+            self._client.unsubscribe(topic)
+        self._subscriptions.forget(topic)
 
     def _iso_now(self) -> str:
         from datetime import datetime, timezone
@@ -2503,6 +2981,6 @@ class MqttLogHandler(logging.Handler):
                     "broker accepts; the plugin's own log has all of it)"
                 )
                 payload = json.dumps(log_line)
-            self._plugin._publish(topic, payload, qos=0, retain=False, quiet=True)
+            self._plugin._forward_line(topic, payload)
         except Exception:
             self.handleError(record)

@@ -83,15 +83,15 @@ class SubscriptionAnswers:
         # Answers whose id was not recorded yet: (refused, when).
         self._early: dict[int, tuple[bool, float]] = {}
         self._refused: set[str] = set()
+        # Held from reading the refused set until the notice says it, so that
+        # of two changes at once the notice ends up saying the later.
+        self._saying = threading.RLock()
 
     def subscribe(self, client: Any, topic: str, qos: int = 1) -> None:
         """Subscribe *client* to *topic*, keeping its id for the answer.
 
-        The lock is not held across ``client.subscribe``: called from outside
-        paho's thread, that can write to the socket and run paho callbacks,
-        and one waiting on this lock would deadlock it. So the SUBACK can, in
-        principle, come before the id is recorded; :meth:`answered` keeps it
-        for :meth:`_record`.
+        Made on a thread other than paho's, the SUBACK can come before the id
+        is recorded here; :meth:`answered` keeps it for :meth:`_record`.
         """
         result = client.subscribe(topic, qos=qos)
         try:
@@ -137,7 +137,6 @@ class SubscriptionAnswers:
                         newly_refused.append(topic)
                 else:
                     self._refused.discard(topic)
-            refused_now = set(self._refused)
         for topic in newly_refused:
             logger.error(
                 "The broker refused this plugin's subscription to %s, so nothing on "
@@ -145,11 +144,18 @@ class SubscriptionAnswers:
                 "Check the broker's permissions for this plugin",
                 topic,
             )
-        # Outside the lock: the notices callback publishes a heartbeat.
-        if refused_now:
-            self._notices.raise_(refused_notice(refused_now))
-        else:
-            self._notices.clear(SUBSCRIPTION_REFUSED_CODE)
+        self._say()
+
+    def _say(self) -> None:
+        """Raise or clear the notice, as the refused set is now."""
+        with self._saying:
+            # Not under the other lock: the notices callback publishes a
+            # heartbeat.
+            refused = self.refused
+            if refused:
+                self._notices.raise_(refused_notice(refused))
+            else:
+                self._notices.clear(SUBSCRIPTION_REFUSED_CODE)
 
     def forget(self, topic: str) -> None:
         """The plugin unsubscribed from *topic*: a refusal of it no longer
@@ -158,11 +164,7 @@ class SubscriptionAnswers:
             if topic not in self._refused:
                 return
             self._refused.discard(topic)
-            refused_now = set(self._refused)
-        if refused_now:
-            self._notices.raise_(refused_notice(refused_now))
-        else:
-            self._notices.clear(SUBSCRIPTION_REFUSED_CODE)
+        self._say()
 
     def connection_lost(self) -> None:
         """The connection ended, or a new socket replaced it. Unanswered
